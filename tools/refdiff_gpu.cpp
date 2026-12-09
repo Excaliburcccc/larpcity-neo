@@ -11,12 +11,15 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "larp/gpu/barriers.h"
+#include "larp/gpu/bufobj.h"
 #include "larp/gpu/descriptor_stage.h"
 #include "larp/gpu/dof.h"
 #include "larp/gpu/hdr.h"
@@ -25,7 +28,9 @@
 #include "larp/gpu/output_mode.h"
 #include "larp/gpu/mips.h"
 #include "larp/gpu/shadow.h"
+#include "larp/gpu/shadow_table.h"
 #include "larp/gpu/ownedslab.h"
+#include "larp/gpu/regions.h"
 #include "larp/gpu/tdr.h"
 #include "larp/gpu/texevents.h"
 
@@ -1128,10 +1133,456 @@ int gpu_mips_cases(u64 n) {
   return 0;
 }
 
+// `refdiff gpu-regions <n>` (refdiff-rs gpu_regions.rs: regions.rs itself with
+// the cases after it): reservations told with the labels of the pool, the
+// heaps and the graphics heap, buffers taken and given back, counts, and then
+// what the table says of ten ranges, its counts and a protection in words.
+void rg_counts(const std::array<u64, gpu::regions::detail::kCounts>& counts) {
+  for (usize i = 0; i < counts.size(); ++i)
+    if (counts[i] != 0) std::printf("%llu=%llu,", ull(i), ull(counts[i]));
+}
+
+int gpu_regions_cases(u64 n) {
+  namespace rg = gpu::regions;
+  struct Label {
+    u32 kind;
+    u64 flags;
+    u32 protect;
+  };
+  static constexpr usize kU = 0x1000;
+  static constexpr Label kPool{0x2040'2000, 0x23, 0x2404};
+  static constexpr Label kLabels[6] = {{0x2000'3000, 0x283, 0x2404}, {0x2000'3000, 0x183, 0x22004}, {0x2000, 0x183, 0x22004},
+                                       {0x2000, 0x27, 0x2404},       {0x2000, 0x27, 0x8404},        {0x1000, 0x23, 0x2004}};
+  static constexpr rg::Why kWhys[5] = {rg::Why::First, rg::Why::Written, rg::Why::Unwatched, rg::Why::BySize, rg::Why::Final};
+  Mix m{2554};
+  for (u64 c = 0; c < n; ++c) {
+    rg::detail::reset();
+    std::printf("%llu", ull(c));
+    std::vector<rg::Range> told;
+    const u32 ops = 4 + m.below(16);
+    for (u32 op = 0; op < ops; ++op) {
+      const u32 k = m.below(10);
+      if (k <= 4) {
+        const Label label = k <= 1 ? kPool : kLabels[m.below(6)];
+        const usize base = (1 + usize{m.below(40)}) * kU;
+        const usize len = (1 + usize{m.below(12)}) * kU;
+        const bool placed = k <= 1 ? m.below(4) == 0 : m.below(2) == 0;
+        rg::reserved(base, len, label.kind, label.flags, label.protect, placed);
+        if (std::find(told.begin(), told.end(), rg::Range{base, len}) == told.end()) told.emplace_back(base, len);
+      } else if (k <= 6) {
+        const usize start_page = 1 + usize{m.below(40)};
+        const usize start = start_page * kU + usize{m.below(2)} * 0x800;
+        const usize len = usize{m.below(4)} * 0x800;
+        std::printf(" t%d", rg::take(start, len) ? 1 : 0);
+      } else if (k == 7) {
+        const usize start_page = 1 + usize{m.below(40)};
+        const usize start = start_page * kU + usize{m.below(2)} * 0x800;
+        std::printf(" u%d", rg::untake(start) ? 1 : 0);
+      } else if (k == 8) {
+        const usize from_page = m.below(56);
+        const usize from = from_page * kU + usize{m.below(2)} * 0x10;
+        const usize len = usize{m.below(6)} * 0x800;
+        const rg::Why w = kWhys[m.below(5)];
+        rg::read(from, from + len);
+        rg::why(from, from + len, w);
+        rg::read_any(from, len);
+      } else {
+        const usize from_page = m.below(56);
+        const usize from = from_page * kU + usize{m.below(2)} * 0x10;
+        const usize len = usize{m.below(6)} * 0x800;
+        switch (m.below(6)) {
+          case 0: rg::refreshed(from, len, m.below(100)); break;
+          case 1: rg::asked(from, m.below(100)); break;
+          case 2: rg::compared(from, len, m.below(64)); break;
+          case 3:
+            rg::kept(from, len);
+            rg::unbacked(from, len);
+            break;
+          case 4: {
+            const usize src = usize{m.below(56)} * kU;
+            rg::on_card(from, src, len);
+            break;
+          }
+          default: rg::into(from, len); break;
+        }
+      }
+    }
+    const auto now = rg::taken_now();
+    std::printf(" | p%llu n%llu tk%llu:%llx pools", ull(rg::pool_placements()), ull(rg::told()), ull(now[0]), ull(now[1]));
+    for (const auto& [s, e] : rg::pool_ranges()) std::printf(" %llx-%llx", ull(s), ull(e));
+    std::printf(" gh");
+    for (const auto& [s, e] : rg::graphics_heap()) std::printf(" %llx-%llx", ull(s), ull(e));
+    std::printf(" wf%llu", ull(rg::with_flags(0x27).size()));
+    for (u32 probe = 0; probe < 10; ++probe) {
+      const usize at_page = m.below(56);
+      const usize at = at_page * kU + usize{m.below(3)} * 0x7ff;
+      const usize len_halves = m.below(5);
+      const usize len = len_halves * 0x800 + usize{m.below(2)};
+      const bool said[10] = {rg::owned(at, len),      rg::touches_owned(at, len), rg::touches_taken(at, len),
+                             rg::in_taken(at, len),   rg::in_wc_heap(at, len),    rg::meets_wc_heap(at, len),
+                             rg::in_coherent(at, len), rg::in_committed_heap(at, len), rg::in_execute_read(at, len),
+                             rg::in_graphics_heap(at, at + len)};
+      u32 bits = 0;
+      for (u32 i = 0; i < 10; ++i) bits |= (said[i] ? 1u : 0u) << i;
+      std::printf(" %llx+%llx=%03x", ull(at), ull(len), bits);
+      for (const usize start : rg::taken_meeting(at, len)) std::printf(",%llx", ull(start));
+      if (const auto pool = rg::pool_range_of(at)) std::printf("@%llx", ull(pool->first));
+      std::printf(" [%s]", rg::detail::taken_met(at, len).c_str());
+    }
+    std::printf(" | counts");
+    for (const auto& [base, len] : told) {
+      std::printf(" %llx+%llx:", ull(base), ull(len));
+      rg_counts(rg::detail::counts_of(base, len));
+    }
+    std::printf(" out:");
+    rg_counts(rg::detail::counts_of(0, 0));
+    const u64 flags_low = m.below(8);
+    const u64 flags = flags_low | u64{m.below(2)} * 0x20;
+    const u32 protect = m.below(0x8'0000);
+    std::printf(" | %s\n", rg::detail::words(flags, protect).c_str());
+  }
+  return 0;
+}
+
+// `refdiff gpu-bufobj <n>` (refdiff-rs gpu_bufobj.rs: bufobj.rs itself with
+// the cases after it): creations by the class's rule in the two heaps, on
+// memory of their own and borrowed, releases, leaving the class, write locks
+// and the counted events, then what the registry says of eight ranges, each
+// object's state and the counts.
+int gpu_bufobj_cases(u64 n) {
+  namespace bo = gpu::bufobj;
+  namespace rg = gpu::regions;
+  static constexpr usize kU = 0x100;
+  static constexpr usize kBases[2] = {0x1'0000, 0x8'0000};
+  static constexpr u16 kBinds[6] = {0x1, 0x1, 0x1, 0x81, 0x104, 0x108};
+  static constexpr u16 kMems[4] = {0, 0, 0x10, 0x8};
+  static constexpr bo::Leave kWhys[4] = {bo::Leave::ReadLock, bo::Leave::ShaderWrites, bo::Leave::CopyDest,
+                                         bo::Leave::LayerWrite};
+  const auto place = [](Mix& m) {
+    const usize h = m.below(2);
+    const usize base = m.below(8) == 0 ? usize{0x7'0000} : kBases[h];
+    const usize start = base + usize{m.below(60)} * kU;
+    const usize len = usize{m.below(5)} * kU;
+    return std::pair<usize, usize>{start, len};
+  };
+  Mix m{1979};
+  std::vector<u8> zeros(64);
+  for (u64 c = 0; c < n; ++c) {
+    bo::detail::reset();
+    rg::detail::reset();
+    rg::reserved(kBases[0], 0x4'0000, 0x2000'3000, 0x283, 0x2404, false);
+    rg::reserved(kBases[1], 0x4'0000, 0x2000'3000, 0x183, 0x22004, false);
+    std::printf("%llu", ull(c));
+    std::vector<bo::ObjectRef> made;
+    const u32 ops = 6 + m.below(24);
+    for (u32 op = 0; op < ops; ++op) {
+      const u32 k = m.below(12);
+      if (k <= 3) {
+        const auto [start, len] = place(m);
+        const u16 bind = kBinds[m.below(6)];
+        const u16 mem = kMems[m.below(4)];
+        const bool by_api = m.below(2) == 0;
+        const auto heap = bo::decide(bind, mem, start, len);
+        if (!heap && k < 3) {
+          bo::left_out(heap.error());
+          std::printf(" o%ua%llu", static_cast<unsigned>(heap.error()), ull(bo::allocated_over(start, len).size()));
+        } else if (!heap) {
+          bo::borrowed_out(heap.error());
+          std::printf(" bo%u", static_cast<unsigned>(heap.error()));
+        } else if (k < 3) {
+          auto object = bo::Object::make(start, len, bind, mem, *heap, by_api, false);
+          std::printf(" c%us%llu", static_cast<unsigned>(*heap), ull(bo::created(object).size()));
+          made.push_back(std::move(object));
+        } else if (bo::meets(start, len)) {
+          bo::borrowed_out(bo::Out::Over);
+          std::printf(" bv");
+        } else {
+          auto object = bo::Object::make(start, len, bind, mem, *heap, by_api, true);
+          const bool took = bo::created_borrowed(object);
+          std::printf(" b%d", took ? 1 : 0);
+          if (took) made.push_back(std::move(object));
+        }
+      } else if (k == 4) {
+        const usize start = place(m).first;
+        std::printf(" r%d", bo::released(start) ? 1 : 0);
+      } else if (k == 5) {
+        const usize start = place(m).first;
+        std::printf(" rb%d", bo::released_borrowed(start) ? 1 : 0);
+      } else if (k == 6) {
+        const auto [at, len] = place(m);
+        bo::leave_over(at, len, kWhys[m.below(4)]);
+      } else if (k <= 9) {
+        const usize pick = m.below(64);
+        const u32 how = m.below(2);
+        const usize bytes = m.below(64);
+        if (!made.empty()) {
+          const bo::Object& object = *made[pick % made.size()];
+          if (k == 7) {
+            bo::lock_opened(object);
+          } else if (k == 8) {
+            std::printf(" k%d", bo::lock_closing(object) ? 1 : 0);
+          } else {
+            bo::sent(object, how == 0 ? bo::Sent::First : bo::Sent::Close, std::span(zeros.data(), bytes));
+            bo::lock_event(object);
+            bo::closed(object, how == 0 ? bo::Closed::BeforeUse : bo::Closed::Sent);
+          }
+        }
+      } else if (k == 10) {
+        const u64 v = m.below(4096);
+        switch (m.below(4)) {
+          case 0: bo::sent_at_submission(v); break;
+          case 1: bo::no_upload(); break;
+          case 2: bo::upload_memory((v & 1) == 0, v); break;
+          default: bo::directory_declared(); break;
+        }
+      } else {
+        const auto [at, len] = place(m);
+        if (m.below(2) == 0)
+          bo::layer_writes(at, len);
+        else
+          bo::destination(at, len);
+      }
+    }
+    std::printf(" | any%d op%llu", bo::any() ? 1 : 0, ull(bo::opened()));
+    for (u32 probe = 0; probe < 8; ++probe) {
+      const usize h = m.below(2);
+      const usize at_page = m.below(64);
+      const usize at = kBases[h] + at_page * kU + usize{m.below(2)} * 0x80;
+      const usize len = usize{m.below(4)} * 0x80;
+      const bo::ObjectRef held = bo::holding(at);
+      const u32 bits = (bo::meets(at, len) ? 1u : 0u) | (bo::in_one(at, len) ? 2u : 0u) | (bo::at(at) ? 4u : 0u) |
+                       (held ? 8u : 0u);
+      std::printf(" %llx+%llx=%x", ull(at), ull(len), bits);
+      if (held) std::printf(",%llx", ull(held->start));
+    }
+    std::printf(" |");
+    for (const bo::ObjectRef& o : made) {
+      const auto left = o->left();
+      std::printf(" %llx+%llx:%u%d%llu", ull(o->start), ull(o->len), left ? static_cast<unsigned>(*left) : 0u,
+                  o->lock_open() ? 1 : 0, ull(o->events()));
+    }
+    std::printf(" | ");
+    const auto counts = bo::detail::counts();
+    for (usize i = 0; i < counts.size(); ++i)
+      if (counts[i] != 0) std::printf("%llu=%llu,", ull(i), ull(counts[i]));
+    std::printf("\n");
+  }
+  return 0;
+}
+
+// `refdiff gpu-shadow-table <n>` (refdiff-rs gpu_shadow_table.rs: shadow.rs's
+// table of title buffers as it stands, with stand-ins for the copies, host
+// and wcheap): buffers registered mirrored, taken and as buffer objects,
+// copies set on entries, releases, the CPU's writes, windows and kept
+// answers, each with what the staged views were told and what was asked of
+// host and wcheap; then eight asks answered every way, and the table.
+std::string g_table_asked;
+std::optional<gpu::shadow::Registered> g_table_class;
+std::set<std::pair<u64, u64>> g_table_loose;
+
+int gpu_shadow_table_cases(u64 n) {
+  namespace sh = gpu::shadow;
+  namespace bo = gpu::bufobj;
+  namespace rg = gpu::regions;
+  namespace st = gpu::descriptor::stage;
+  static constexpr u64 kU = 0x100;
+  static constexpr u64 kBases[2] = {0x10'0000, 0x80'0000};
+  const auto place = [](Mix& m) {
+    const u64 base = kBases[m.below(2)];
+    const u64 start = base + u64{m.below(24)} * kU;
+    const u64 len = u64{m.below(6)} * kU;
+    return std::pair<u64, u64>{start, len + u64{m.below(3)} * 4};
+  };
+  sh::ShadowHooks hooks;
+  hooks.registering = [](usize, usize) {
+    sh::Registered cls;
+    if (g_table_class) cls = std::move(*g_table_class);
+    g_table_class.reset();
+    return cls;
+  };
+  hooks.stale_entry = [](bool had) { g_table_asked += had ? " st1" : " st0"; };
+  hooks.retire = [](sh::ShadowRef copy) { g_table_asked += " ret" + std::to_string(copy->id); };
+  hooks.owned_upload = [](const sh::ShadowRef& copy, sh::Upload why) {
+    g_table_asked += " up" + std::to_string(copy->id) + ":" + std::to_string(static_cast<unsigned>(why));
+  };
+  hooks.windows_over = [](u64 start, u64 end) {
+    usize count = 0;
+    const u64 low = start > sh::kWindow ? start - sh::kWindow : 0;
+    for (auto it = g_table_loose.lower_bound({low, 0}); it != g_table_loose.end() && it->first < end; ++it)
+      if (it->first + it->second > start) ++count;
+    return count;
+  };
+  Mix m{5226};
+  for (u64 c = 0; c < n; ++c) {
+    sh::detail::reset();
+    sh::set_shadow_hooks(hooks);
+    g_table_loose.clear();
+    g_table_asked.clear();
+    g_table_class.reset();
+    bo::detail::reset();
+    rg::detail::reset();
+    // The second base is the graphics heap's.
+    rg::reserved(static_cast<usize>(kBases[1]), 0x1'0000, 0x2040'2000, 0x27, 0x2404, false);
+    const u64 opened0 = sh::detail::opened();
+    const u64 refused0 = rg::refused_count(rg::Refused::WindowBefore);
+    u64 told_upto = st::seq();
+    std::printf("%llu", ull(c));
+    std::vector<bo::ObjectRef> objects;
+    u64 next_id = 1;
+    const u32 ops = 8 + m.below(24);
+    for (u32 i = 0; i < ops; ++i) {
+      const u32 op = m.below(16);
+      const auto [start, len] = place(m);
+      const usize resource = usize{m.below(3)} + 1;
+      const usize pick = m.below(64);
+      const bool flag = m.below(2) == 0;
+      if (op <= 3) {
+        sh::register_buffer(resource, start, len);
+        std::printf(" r");
+      } else if (op == 4) {
+        g_table_class = sh::Registered{sh::Registered::Kind::Taken, flag, nullptr};
+        sh::register_buffer(resource, start, len);
+        std::printf(" t");
+      } else if (op == 5) {
+        auto object =
+            bo::Object::make(static_cast<usize>(start), static_cast<usize>(len), 1, 0, bo::Heap::WcHeap, flag, false);
+        (void)bo::created(object);
+        if (flag) {
+          g_table_class = sh::Registered{sh::Registered::Kind::Uploaded, false, object};
+          sh::register_buffer(resource, start, len);
+        } else {
+          sh::register_object(object);
+        }
+        objects.push_back(std::move(object));
+        std::printf(" o");
+      } else if (op == 6) {
+        sh::unregister(resource, start);
+        std::printf(" u");
+      } else if (op == 7) {
+        // A copy made for the entry of some buffer (as the lookup does).
+        const sh::detail::Writing table = sh::detail::buffers_mut();
+        if (!table.map.empty()) {
+          auto it = table.map.begin();
+          std::advance(it, static_cast<std::ptrdiff_t>(pick % table.map.size()));
+          sh::detail::Entry& entry = it->second;
+          auto copy = std::make_shared<sh::Shadow>();
+          copy->id = next_id;
+          copy->taken = entry.taken;
+          if (entry.object != nullptr && entry.object->in_class()) copy->uploaded = entry.object;
+          copy->readback = entry.taken && flag;
+          entry.shadow = std::move(copy);
+          std::printf(" c%llu", ull(next_id));
+          next_id += 1;
+        }
+      } else if (op == 8) {
+        if (!objects.empty()) {
+          const bo::ObjectRef& object = objects[pick % objects.size()];
+          if (flag) {
+            std::printf(" ow%u", static_cast<unsigned>(sh::object_written(object)));
+          } else {
+            sh::let_go_object(object);
+            std::printf(" og");
+          }
+        }
+      } else if (op == 9) {
+        const auto went = sh::taken_written(start);
+        std::printf(" tw%d", went ? (*went ? 1 : 0) : 2);
+      } else if (op == 10) {
+        std::printf(" rw%d", sh::readback_written(start) ? 1 : 0);
+      } else if (op == 11) {
+        std::printf(" tg%d", sh::let_go_taken(start) ? 1 : 0);
+      } else if (op == 12) {
+        g_table_loose.insert({start & ~u64{0xfff}, 0x1000 + len});
+        std::printf(" w");
+      } else if (op == 13) {
+        if (!objects.empty()) objects[pick % objects.size()]->leave(bo::Leave::CopyDest);
+        // (What a leave tells the staged views is bufobj's, not the table's.)
+        told_upto = st::seq();
+      } else if (op == 14) {
+        // An answer kept, as the lookup keeps one.
+        const u64 end = start + len;
+        std::optional<sh::detail::Kept> answer;
+        {
+          const sh::detail::Reading table = sh::detail::buffers();
+          if (const auto span = sh::detail::holding_span(table.map, start, end)) {
+            const sh::detail::Entry& entry = table.map.find(span->key)->second;
+            if (entry.shadow != nullptr)
+              answer = sh::detail::Kept{sh::detail::opened(), span->from, span->until, entry.end, entry.shadow};
+          }
+        }
+        if (answer) {
+          sh::detail::keep(std::move(*answer));
+          std::printf(" k");
+        }
+      } else {
+        std::printf(" m%d", sh::meets_registered(static_cast<usize>(start), static_cast<usize>(len)) ? 1 : 0);
+      }
+      const u64 told_now = st::seq();
+      if (told_now != told_upto || !g_table_asked.empty()) {
+        std::printf("[");
+        if (const auto told = st::changes_in(told_upto, told_now)) {
+          for (auto it = told->rbegin(); it != told->rend(); ++it) std::printf(" %llx-%llx", ull(it->first), ull(it->second));
+        } else {
+          std::printf(" lost");
+        }
+        std::printf(";%s]", g_table_asked.c_str());
+        g_table_asked.clear();
+        told_upto = told_now;
+      }
+    }
+    {
+      const sh::detail::Reading table = sh::detail::buffers();
+      std::printf(" | op%llu n%llu", ull(sh::detail::opened() - opened0), ull(table.map.size()));
+    }
+    for (u32 probe = 0; probe < 8; ++probe) {
+      const auto [address, len] = place(m);
+      const u64 end = address + len;
+      const u64 sixteens = m.below(8);
+      const u64 width = sixteens * 16 + (m.below(4) == 0 ? 4 : 0);
+      const u64 read_end = address + u64{m.below(40)} * 4;
+      std::printf(" %llx+%llx:", ull(address), ull(len));
+      {
+        const sh::detail::Reading table = sh::detail::buffers();
+        if (const auto key = sh::detail::holding(table.map, address, end)) {
+          std::printf("h%llx/%llu", ull(key->first), ull(key->second));
+          if (const auto heap = sh::detail::heap_buffer(table.map, *key))
+            std::printf("g%llx-%llx", ull(heap->first), ull(heap->second));
+          else
+            std::printf("-");
+        } else {
+          std::printf("n");
+        }
+        if (const auto span = sh::detail::holding_span(table.map, address, end))
+          std::printf("s%llx/%llu,%llx,%llx", ull(span->key.first), ull(span->key.second), ull(span->from), ull(span->until));
+        else
+          std::printf("n");
+      }
+      const sh::ShadowRef kept = sh::detail::kept(address, end);
+      std::printf("k%lluv%llxz%d", ull(kept ? kept->id : 0), ull(sh::view_extent(address, width, read_end)),
+                  sh::in_null_page(address) ? 1 : 0);
+    }
+    std::printf(" |");
+    {
+      const sh::detail::Reading table = sh::detail::buffers();
+      for (const auto& [key, e] : table.map)
+        std::printf(" %llx/%llu-%llx:%llu%d%d%d", ull(key.first), ull(key.second), ull(e.end), ull(e.shadow ? e.shadow->id : 0),
+                    e.taken ? 1 : 0, e.upload ? 1 : 0, e.object ? 1 : 0);
+    }
+    std::printf(" | wb%llu ov%llu\n", ull(rg::refused_count(rg::Refused::WindowBefore) - refused0),
+                ull(bo::detail::counts()[bo::detail::kOverlaid]));
+  }
+  sh::detail::reset();
+  return 0;
+}
+
 }  // namespace
 
 // The modes of this file; -1 where `argv[1]` is none of them.
+// tools/refdiff_gpu_mem.cpp: the memory-management cluster's modes; -1 where the mode is not one of its.
+int gpu_mem_run(int argc, char** argv);
+
 int gpu_run(int argc, char** argv) {
+  if (const int mem = gpu_mem_run(argc, argv); mem >= 0) return mem;
   if (argc >= 3 && std::strcmp(argv[1], "gpu-leaves") == 0) return gpu_leaves_cases(std::strtoull(argv[2], nullptr, 10));
   if (argc >= 3 && std::strcmp(argv[1], "gpu-barriers") == 0)
     return gpu_barriers_cases(std::strtoull(argv[2], nullptr, 10));
@@ -1140,5 +1591,9 @@ int gpu_run(int argc, char** argv) {
     return gpu_texevents_cases(std::strtoull(argv[2], nullptr, 10));
   if (argc >= 3 && std::strcmp(argv[1], "gpu-shadow") == 0) return gpu_shadow_cases(std::strtoull(argv[2], nullptr, 10));
   if (argc >= 3 && std::strcmp(argv[1], "gpu-mips") == 0) return gpu_mips_cases(std::strtoull(argv[2], nullptr, 10));
+  if (argc >= 3 && std::strcmp(argv[1], "gpu-bufobj") == 0) return gpu_bufobj_cases(std::strtoull(argv[2], nullptr, 10));
+  if (argc >= 3 && std::strcmp(argv[1], "gpu-shadow-table") == 0)
+    return gpu_shadow_table_cases(std::strtoull(argv[2], nullptr, 10));
+  if (argc >= 3 && std::strcmp(argv[1], "gpu-regions") == 0) return gpu_regions_cases(std::strtoull(argv[2], nullptr, 10));
   return -1;
 }

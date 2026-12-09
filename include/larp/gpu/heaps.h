@@ -74,6 +74,7 @@ struct HeapsHooks {
   void (*piece_back)(Pool pool, Place place, u64 bytes) = nullptr;  // larp_gpu::hostmem::piece_back
 };
 void set_heaps_hooks(const HeapsHooks& hooks) noexcept;
+[[nodiscard]] HeapsHooks heaps_hooks() noexcept;
 
 // A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 // starting in `state` (D3D12_RESOURCE_STATES) with `flags`

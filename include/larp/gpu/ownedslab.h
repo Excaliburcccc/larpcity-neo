@@ -189,6 +189,7 @@ struct OwnedslabHooks {
   void (*host_name)(ID3D12Heap* heap, std::string (*name)()) = nullptr;
 };
 void set_ownedslab_hooks(const OwnedslabHooks& hooks) noexcept;
+[[nodiscard]] const OwnedslabHooks& ownedslab_hooks() noexcept;
 
 // A heap and an offset in it, never placed before, for a buffer of `size`
 // bytes, and the place to keep with the copy; none for a copy to commit on

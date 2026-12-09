@@ -72,6 +72,7 @@ std::optional<HeapRef> make() {
 }  // namespace
 
 void set_ownedslab_hooks(const OwnedslabHooks& hooks) noexcept { g_hooks = hooks; }
+const OwnedslabHooks& ownedslab_hooks() noexcept { return g_hooks; }
 
 std::optional<Place> place(u64 size) {
   const std::lock_guard lock(g_slabs_lock);

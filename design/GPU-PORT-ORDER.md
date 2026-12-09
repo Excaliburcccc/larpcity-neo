@@ -10,7 +10,7 @@ Counts are Rust lines of the release (06c7b857). ~~Struck~~ modules are done in 
 |---|---|---|---|
 | 1 | ~~hdr~~ (154) | 154 | - |
 | 2 | ~~hud_layout~~ (140) | 140 | - |
-| 3 | mfg (1159) | 1159 | - |
+| 3 | ~~mfg~~ (1159) | 1159 | - |
 | 4 | ~~perf_flags~~ (92) | 92 | - |
 | 5 | ~~submitzones~~ (195) | 195 | - |
 | 6 | ~~residency~~ (331) | 331 | - |
@@ -19,7 +19,7 @@ Counts are Rust lines of the release (06c7b857). ~~Struck~~ modules are done in 
 | 9 | ~~nvapi~~ (253) | 253 | - |
 | 10 | ~~output_mode~~ (67) | 67 | - |
 | 11 | ~~tdr~~ (145) | 145 | - |
-| 12 | **cycle of 87**: aftermath (408), allocators (329), askwhy (993), ~~barriers~~ (1661), bufobj (2654), bvh (379), byteviews (162), capture (1707), cardmem (360), cardzones (1305), constcheck (339), copyback (2630), copystat (1703), ~~descriptor~~ (9943), ~~device~~ (420), dlss (1921), dlssfg (2758), draw (7997), ~~fence~~ (424), ffx (438), fillclose (214), finals (1630), formatviews (194), ~~frame~~ (205), framewaits (367), fsr (555), fsrfg (380), halves (189), heapfeed (2166), ~~heaps~~ (466), host (19744), hostmem (470), ~~hudless~~ (324), indirect (1090), ~~list~~ (3543), loopreport (113), made (61), memory (845), ~~mips~~ (2809), mvfg (674), nullviews (441), ~~object~~ (585), overlay (3167), ~~ownedslab~~ (328), pager (1425), passes (700), passrec (2080), pickwatch (182), pieces (1552), ~~pipeline~~ (11390), *pix* (2479), planes (435), poolheap (490), *query* (762), ~~queue~~ (1947), queues (470), reflex (582), regions (2554), ~~resource~~ (4350), rootsize (324), rt (5236), safecopy (368), ~~shader_cache~~ (465), shader_replace (1470), *shadow* (5226), sharpen (505), shows (312), ~~signature~~ (94), skinstat (126), slfg (1962), slotfree (537), sparse (655), staging (294), stall (419), streamed (295), tablefill (488), tableslots (230), ~~texevents~~ (4910), texheap (191), texlevels (332), texture (549), titleviews (279), vmcalls (460), watch (2497), wcdemand (206), wcheap (1565), writers (469) | 140953 | hdr, hud_layout, mfg, nvapi, output_mode, perf_flags, primitive, residency, sampler, submitzones, tdr |
+| 12 | **cycle of 87**: aftermath (408), ~~allocators~~ (329), askwhy (993), ~~barriers~~ (1661), ~~bufobj~~ (2654), bvh (379), byteviews (162), capture (1707), ~~cardmem~~ (360), cardzones (1305), constcheck (339), copyback (2630), ~~copystat~~ (1703), ~~descriptor~~ (9943), ~~device~~ (420), dlss (1921), dlssfg (2758), draw (7997), ~~fence~~ (424), ~~ffx~~ (438), fillclose (214), ~~finals~~ (1630), formatviews (194), ~~frame~~ (205), ~~framewaits~~ (367), fsr (555), fsrfg (380), halves (189), ~~heapfeed~~ (2166), ~~heaps~~ (466), host (19744), ~~hostmem~~ (470), ~~hudless~~ (324), indirect (1090), ~~list~~ (3543), loopreport (113), made (61), memory (845), ~~mips~~ (2809), mvfg (674), nullviews (441), ~~object~~ (585), ~~overlay~~ (3167), ~~ownedslab~~ (328), ~~pager~~ (1425), passes (700), passrec (2080), pickwatch (182), pieces (1552), ~~pipeline~~ (11390), *pix* (2479), ~~planes~~ (435), ~~poolheap~~ (490), *query* (762), ~~queue~~ (1947), queues (470), ~~reflex~~ (582), ~~regions~~ (2554), ~~resource~~ (4350), rootsize (324), rt (5236), safecopy (368), ~~shader_cache~~ (465), shader_replace (1470), *shadow* (5226), sharpen (505), shows (312), ~~signature~~ (94), skinstat (126), slfg (1962), slotfree (537), sparse (655), ~~staging~~ (294), stall (419), ~~streamed~~ (295), tablefill (488), tableslots (230), ~~texevents~~ (4910), ~~texheap~~ (191), texlevels (332), texture (549), titleviews (279), vmcalls (460), watch (2497), wcdemand (206), wcheap (1565), writers (469) | 140953 | hdr, hud_layout, mfg, nvapi, output_mode, perf_flags, primitive, residency, sampler, submitzones, tdr |
 | 13 | ~~console~~ (50) | 50 | - |
 | 14 | ~~dof~~ (208) | 208 | - |
 | 15 | ~~dxgi~~ (265) | 265 | console, device, object |
@@ -115,10 +115,51 @@ The largest cycle: 87 modules, 140953 of 144468 lines.
 - `mips` is ported (row 17za, `gpu/mips.h`); `host.rs` gets `take`, `sent`, `submission`,
   `remade` and `line` from it and fills `MipsHooks` (`host_read_now`, cardmem's figures,
   texheap's bytes, finals, pager); the front end's replaced mip functions call the rest.
-- Next, in this order: the rest of `shadow` with `regions` and `bufobj`, then `draw.rs`
+- `hostmem`, `cardmem` and `texheap` (row 17zb): the host's memory account, the card's figures from the OS
+  budget and the heaps of placed textures (D3D12MA, vendored). `host.rs` fills `HostmemHooks`,
+  `CardmemHooks` and `TexheapHooks` (the device, the video memory and its groups) and calls their
+  `install()`s; the front end's budget ask (`cardmem::ask`) and the texture drop are the runtime's.
+- `regions` is ported (row 17zg, `gpu/regions.h`): the reservations' labels, the memory
+  the GPU owns, the heaps and the counts. The hle layer is to call `reserved` and
+  `mapped_pages_from`; `shadow` fills `RegionsHooks::owned_copies`; `wcheap` calls `take`
+  and `untake`.
+- `bufobj` is ported (row 17zh, `gpu/bufobj.h`): the registry of uploaded buffer objects.
+  `wcheap` and the front end's buffer creation call `decide`, `created` and the releases;
+  the lists call `leave_over`, `destination` and the lock functions.
+- `shadow`'s table of title buffers is ported (row 17zi, `gpu/shadow_table.h`), with
+  `ShadowHooks` for `wcheap::registering`, `wcheap::stale_entry`, `host::retire`, the
+  upload of a copy and the windows over a taken buffer. What is left of `shadow` is the
+  copies: `Shadow` itself (its host buffer, the card copy, `pending`, `flights`, the
+  refresh from title memory and the merge back), the lookup (`lookup`, `missed`, `loose`,
+  `found` with the thread-counted `Found`), `let_go_idle`, the wide workers, the snapshots
+  and the owned uploads. All of it makes or maps host buffers, so it goes with `host.rs`'s
+  buffer section (`shared_buffer`, `retire`, `moment`, `read_title`) or behind more hooks.
+- `finals` and `streamed` (row 17zj): the table of final ranges and the pager's windows. `shadow`'s copies
+  hold a `finals::Held` and call `refresh`; `pieces::filled` goes through `StreamedHooks`.
+- `pager` (row 17zk): the allocator over the title's streaming arena. `host.rs` fills `PagerHooks`
+  (`host_adapter_memory`), `pieces` and `rt` their release entries, `texevents` its `placed_in`; the title
+  hooks call `pager::install` with the title's structure once the switch of roadmap item 2 is taken.
+- `allocators` and `poolheap` (row 17zl): the host lists' command allocators and the alias pool's heaps.
+  `host.rs`' lists take `allocators::create`, `open` and `closed_list` and fill `AllocatorsHooks`;
+  `regions` fills `PoolheapHooks`' four `regions_pool_*` entries (or `poolheap` calls it directly once
+  both are in).
+- `staging` and `heapfeed` (row 17zm): upload arenas and the fed graphics heap. `shadow`'s fed copy calls
+  `heapfeed::fill(shadow, start, len, buffer)` and keeps its buffer objects' uploads in a
+  `staging::Staging` of its own; `host.rs` fills `StagingHooks` and `HeapfeedHooks` (`host_copy_send` is
+  `copy_send_refs` with `CopyClass::Heap`) and calls `take_for_send`, `send`, `trim_uploads` and `line`.
+  copystat.rs is built only with the `diagnostics` feature: nothing of it is ported.
+- Next, in this order: the copies of `shadow`, then `draw.rs`
   (7,997: its `State` holds a `stage::Live` and reads tables through `stage::take`, `find`
   and `quick`) and `host.rs` (19,482: `HostList` is what `ListHooks`, `BarriersHooks` and
   `HudlessHooks` wait for; `retire_release` and the reaper are what `StageHooks` waits
   for), by section. Whatever a module needs from `host` goes behind a hook table until
   then; `host.rs` needs a real device to test. Of texture.rs only `Part` and
   `detile_into` are ported (in `texevents`' `detail`).
+- `mfg` (row 17pa): ported whole; nothing calls it until `dlssfg` is ported.
+- `framewaits`, `planes` (row 17pb): ported, with `gpu/present_hooks.h` for what the presentation
+  modules ask of `host`, `shows`, `hostmem`, `cardmem`, `slfg` and `dlssfg` until those land.
+- `overlay` (row 17pc): ported with its font, panels, performance panel and painted panel; its
+  `record` waits for `host` (upload buffers, render target views, the shader compiler).
+- `reflex` (row 17pd): ported; NVAPI by interface number, Streamline's path through `PresentHooks`.
+- `ffx` (row 17pe): ported; `fsr`, `fsrfg`, `dlss`, `mvfg` and `dlssfg` are what is left of the
+  frame-presentation group (with `slfg`, `sharpen` and the NIS assets `sharpen` uses).

@@ -25,6 +25,18 @@ set(ZYDIS_FEATURE_ENCODER OFF CACHE BOOL "" FORCE)
 set(ZYCORE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/zydis EXCLUDE_FROM_ALL SYSTEM)
 
+# D3D12 Memory Allocator 3.3.0 (MIT, third_party/d3d12ma, as the release's larp-gpu builds it): the heaps of
+# gpu/texheap.h. Added before our warning flags, as Zydis; its namespace is renamed so that it links beside the
+# Rust layer's own copy of it.
+if(WIN32)
+  add_library(larp_d3d12ma STATIC third_party/d3d12ma/D3D12MemAlloc.cpp)
+  target_include_directories(larp_d3d12ma SYSTEM PUBLIC third_party/d3d12ma)
+  target_compile_definitions(larp_d3d12ma PUBLIC D3D12MA=larp_d3d12ma NOMINMAX WIN32_LEAN_AND_MEAN)
+  if(MSVC)
+    target_compile_options(larp_d3d12ma PRIVATE /w)
+  endif()
+endif()
+
 if(MSVC)
   # C++ only: MASM (loader/replay_thunk.asm) takes none of these.
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/W4;/WX;/permissive-;/Zc:__cplusplus;/Zc:preprocessor;/utf-8;/EHsc;/GR-;/wd4324>")
@@ -172,7 +184,45 @@ target_sources(larp_gpu PRIVATE src/gpu/output_mode.cpp src/gpu/dof.cpp src/gpu/
   $<$<PLATFORM_ID:Windows>:src/gpu/texevents_registry_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/texevents_objects_win.cpp>
   src/gpu/shadow.cpp
-  $<$<PLATFORM_ID:Windows>:src/gpu/mips_win.cpp>)
+  $<$<PLATFORM_ID:Windows>:src/gpu/mips_win.cpp>
+  src/gpu/regions.cpp src/gpu/bufobj.cpp src/gpu/shadow_table.cpp)
+
+# larp-gpu's memory-management cluster (design/PROGRESS.md rows 17zc on): hostmem.rs, cardmem.rs and texheap.rs.
+target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/hostmem_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/cardmem_win.cpp> $<$<PLATFORM_ID:Windows>:src/gpu/texheap_win.cpp>)
+if(WIN32)
+  target_link_libraries(larp_gpu PRIVATE larp_d3d12ma)
+endif()
+
+# The frame-presentation modules (mfg, framewaits, planes, the overlay, reflex, the upscalers, the frame generators).
+target_sources(larp_gpu PRIVATE src/gpu/mfg.cpp
+  $<$<PLATFORM_ID:Windows>:src/gpu/mfg_win.cpp>
+  src/gpu/present_hooks.cpp
+  $<$<PLATFORM_ID:Windows>:src/gpu/framewaits_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/planes_win.cpp>
+  src/gpu/overlay.cpp
+  $<$<PLATFORM_ID:Windows>:src/gpu/overlay_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/overlay_font_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/overlay_perf_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/reflex_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/ffx_win.cpp>
+  )  # larp_gpu: presentation
+# The overlay's text beyond its own font and the small performance panel are drawn with GDI; F9 is polled.
+target_link_libraries(larp_gpu PUBLIC $<$<PLATFORM_ID:Windows>:gdi32> $<$<PLATFORM_ID:Windows>:user32>)
+
+# finals.rs and streamed.rs.
+target_sources(larp_gpu PRIVATE src/gpu/finals.cpp $<$<PLATFORM_ID:Windows>:src/gpu/streamed_win.cpp>)
+
+# pager.rs.
+target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/pager_win.cpp>)
+
+# allocators.rs and poolheap.rs.
+target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/allocators_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/poolheap_win.cpp>)
+
+# staging.rs and heapfeed.rs.
+target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/staging_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/heapfeed_win.cpp>)
 
 # larp-shader: the console shader translator (the GFX10 decoder so far).
 larp_library(larp_shader
@@ -433,7 +483,21 @@ if(LARP_TESTS)
     tests/unit/gpu/barriers_test.cpp tests/unit/gpu/hudless_test.cpp
     tests/unit/gpu/descriptor_stage_test.cpp tests/unit/gpu/texevents_test.cpp
     tests/unit/gpu/texevents_registry_test.cpp tests/unit/gpu/shadow_test.cpp
-    tests/unit/gpu/mips_test.cpp)
+    tests/unit/gpu/mips_test.cpp tests/unit/gpu/regions_test.cpp
+    tests/unit/gpu/bufobj_test.cpp tests/unit/gpu/shadow_table_test.cpp)
+  # larp-gpu's memory-management cluster.
+  target_sources(larp_unit PRIVATE tests/unit/gpu/cardmem_test.cpp)
+  # larp-gpu: the frame-presentation modules.
+  target_sources(larp_unit PRIVATE tests/unit/gpu/mfg_test.cpp
+    tests/unit/gpu/framewaits_test.cpp tests/unit/gpu/planes_test.cpp
+    tests/unit/gpu/overlay_test.cpp
+    tests/unit/gpu/reflex_test.cpp
+    tests/unit/gpu/ffx_test.cpp
+    )  # larp_unit: presentation
+  target_sources(larp_unit PRIVATE tests/unit/gpu/finals_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/pager_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/poolheap_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/heapfeed_test.cpp)
   # apps/larp title hooks (no GPU layer behind them here: apps/larp/layer.h).
   target_sources(larp_unit PRIVATE tests/unit/app/hooks_test.cpp apps/larp/hooks.cpp apps/larp/pieces.cpp apps/larp/copyback.cpp)
   # apps/larp mips, subrender and heap_events (a stand-in layer in the tests).
@@ -633,6 +697,39 @@ if(LARP_TESTS)
   # larp-gpu output_mode.rs, hdr.rs, hud_layout.rs, tdr.rs, nvapi.rs, dof.rs and ownedslab.rs vs the Rust:
   # 1,000 of 25,000 cases (tools/refdiff_gpu.cpp).
   target_sources(refdiff PRIVATE tools/refdiff_gpu.cpp)
+  # The frame-presentation modules' modes (tools/refdiff_gpu_present.cpp), 2,000 of 30,000 cases each.
+  target_sources(refdiff PRIVATE tools/refdiff_gpu_present.cpp)
+  # larp-gpu mfg.rs (the switch, the architectures, the policy and its notes, PE images and their gates) vs the Rust.
+  add_test(NAME refdiff_gpu_mfg COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-mfg -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_mfg_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_mfg_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # larp-gpu framewaits.rs (the lines of a report from sums of every magnitude) vs the Rust.
+  add_test(NAME refdiff_gpu_framewaits COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-framewaits -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_framewaits_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_framewaits_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # larp-gpu planes.rs (the exposure and its figures, the viewport that keeps the aspect, a plane's draw) vs the Rust.
+  add_test(NAME refdiff_gpu_planes COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-planes -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_planes_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_planes_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # larp-gpu overlay.rs and overlay/ (a panel's fit, its drawing, the encodings, the squeeze, the frame lows, the panels' settings, the small panel) vs the Rust.
+  add_test(NAME refdiff_gpu_overlay COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-overlay -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_overlay_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_overlay_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # larp-gpu reflex.rs (the frames' numbers from tick to present, the markers NVAPI is given, the line) vs the Rust.
+  add_test(NAME refdiff_gpu_reflex COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-reflex -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_reflex_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_reflex_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # larp-gpu ffx.rs (a DXGI format as FidelityFX names it, a texture's description, the library's path, a loaded library's text) vs the Rust.
+  add_test(NAME refdiff_gpu_ffx COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-ffx -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_ffx_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_ffx_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # refdiff: presentation
   add_test(NAME refdiff_gpu_leaves COMMAND ${CMAKE_COMMAND}
     -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-leaves -DARGS=1000
     -DOUT=${PROJECT_BINARY_DIR}/gpu_leaves_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_leaves_golden.txt
@@ -660,6 +757,45 @@ if(LARP_TESTS)
   add_test(NAME refdiff_gpu_mips COMMAND ${CMAKE_COMMAND}
     -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-mips -DARGS=2000
     -DOUT=${PROJECT_BINARY_DIR}/gpu_mips_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_mips_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  add_test(NAME refdiff_gpu_regions COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-regions -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_regions_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_regions_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  add_test(NAME refdiff_gpu_bufobj COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-bufobj -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_bufobj_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_bufobj_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  add_test(NAME refdiff_gpu_shadow_table COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-shadow-table -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_shadow_table_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_shadow_table_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # larp-gpu's memory-management cluster (tools/refdiff_gpu_mem.cpp), 2,000 of 30,000 cases each.
+  target_sources(refdiff PRIVATE tools/refdiff_gpu_mem.cpp)
+  # cardmem.rs and hostmem.rs: the figures, the classes, the account and its line.
+  add_test(NAME refdiff_gpu_cardmem COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-cardmem -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_cardmem_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_cardmem_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # finals.rs and streamed.rs: the table of final ranges, a host copy's parts, the pager's windows.
+  add_test(NAME refdiff_gpu_finals COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-finals -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_finals_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_finals_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # pager.rs: the shapes, the refusals' line, the allocator over resource maps.
+  add_test(NAME refdiff_gpu_pager COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-pager -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_pager_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_pager_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # poolheap.rs: the alias pool's layout.
+  add_test(NAME refdiff_gpu_poolheap COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-poolheap -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_poolheap_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_poolheap_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # heapfeed.rs and staging.rs: the fed heap's ranges, copies and lines, the upload arenas.
+  add_test(NAME refdiff_gpu_heapfeed COMMAND ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-heapfeed -DARGS=2000
+    -DOUT=${PROJECT_BINARY_DIR}/gpu_heapfeed_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_heapfeed_golden.txt
     -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
   # zlib inflate into a fixed buffer (dstorage's inflate_into) vs zlib-rs: 1,500 of 6,000 cases.
   add_test(NAME refdiff_zlib COMMAND ${CMAKE_COMMAND}
@@ -695,3 +831,6 @@ include(cmake/Bench.cmake)
 
 # Micro-benchmarks of the runtime's own optimisations (larp/hle/perf_switch.h), built only when asked for.
 include(cmake/HlePerf.cmake)
+
+# LarpNeo.exe, the launcher of the package (apps/launcher), and its tests.
+include(cmake/Launcher.cmake)

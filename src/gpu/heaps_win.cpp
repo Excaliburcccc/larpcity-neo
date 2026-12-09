@@ -310,6 +310,16 @@ void set_heaps_hooks(const HeapsHooks& h) noexcept {
   g_piece_back.store(h.piece_back, std::memory_order_release);
 }
 
+HeapsHooks heaps_hooks() noexcept {
+  HeapsHooks h;
+  h.made_at = g_made_at.load(std::memory_order_acquire);
+  h.heap_of_pieces = g_heap_of_pieces.load(std::memory_order_acquire);
+  h.heap_of_pieces_gone = g_heap_of_pieces_gone.load(std::memory_order_acquire);
+  h.piece = g_piece.load(std::memory_order_acquire);
+  h.piece_back = g_piece_back.load(std::memory_order_acquire);
+  return h;
+}
+
 ID3D12Resource* buffer(ID3D12Device* device, Kind kind, Pool pool, u64 size, u32 state, u32 flags,
                        const std::source_location& caller) {
   const u64 width = size > 1 ? size : 1;

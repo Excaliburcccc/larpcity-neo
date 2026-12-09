@@ -2087,6 +2087,8 @@ static int resource_run(const char* path, u64 limit, bool full) {
 int emit_run(int argc, char** argv);
 // tools/refdiff_gpu.cpp: `refdiff gpu-leaves <n>` and the later larp-gpu modes; -1 where the mode is not one of its.
 int gpu_run(int argc, char** argv);
+// tools/refdiff_gpu_present.cpp: the modes of larp-gpu's frame-presentation modules; -1 where the mode is not one of its.
+int gpu_present_run(int argc, char** argv);
 
 
 // tools/refdiff_lower.cpp: `refdiff translate`, `emit lower|io|analyses`, `translate-cache`; -1 where the mode is not one of its.
@@ -2106,6 +2108,7 @@ int main(int argc, char** argv) {
     return spill_run(argv[2], argc > 3 ? std::strtoull(argv[3], nullptr, 10) : ~0ull);
   if (argc >= 3 && std::strcmp(argv[1], "native") == 0) return native_run(std::strtoull(argv[2], nullptr, 10));
   if (argc >= 3 && std::strcmp(argv[1], "dxbc") == 0) return dxbc_run(std::strtoull(argv[2], nullptr, 10));
+  if (const int present = gpu_present_run(argc, argv); present >= 0) return present;
   if (const int gpu = gpu_run(argc, argv); gpu >= 0) return gpu;
   if (argc >= 3 && std::strcmp(argv[1], "gfx10-text") == 0) return gfx10_text_run(std::strtoull(argv[2], nullptr, 10));
   if (argc >= 3 && std::strcmp(argv[1], "gfx10-fields") == 0) return gfx10_fields_run(std::strtoull(argv[2], nullptr, 10));
