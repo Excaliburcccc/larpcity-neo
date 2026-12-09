@@ -2,7 +2,7 @@
 # step needs only earlier ones, from the Rust's `crate::` references.
 # Usage (from the released source; the hand-written "How to go on" section of
 # the file there is kept):
-#   python tools/gpu-port-order.py F:/larpcitycpp-build/rel-src/crates/larp-gpu/src design/GPU-PORT-ORDER.md
+#   python tools/gpu-port-order.py <build root>/rel-src/crates/larp-gpu/src design/GPU-PORT-ORDER.md
 # With no second argument the table alone goes to stdout.
 import os
 import re

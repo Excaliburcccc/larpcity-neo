@@ -7,7 +7,11 @@
 // for its packets and output, and then queues per-stream commands (activate,
 // process, reset, deactivate) and dequeues one result per command. Each
 // command is decoded when it is queued, so its result is ready at once; the
-// order of results is the order of commands.
+// order of results is the order of commands. With LARP_AUDIO_DECODE_THREAD=1
+// (off by default; larp/hle/perf_switch.h) a connection's commands run on a
+// thread of its own instead, in the same order and with the same results,
+// and XApuDequeueResult says "pending" until a command has run (apu_win.cpp,
+// `Async`, has the why and the how).
 //
 // The Opus decoder itself is not in this library: the Rust runtime decodes
 // with the `opus-pure` crate, and this build reaches the same crate through
@@ -31,6 +35,7 @@ namespace larp::hle::apu {
 using xgameruntime::Hresult;
 
 inline constexpr Hresult kNotImpl = static_cast<Hresult>(0x80004001u);      // E_NOTIMPL
+inline constexpr Hresult kFail = static_cast<Hresult>(0x80004005u);         // E_FAIL
 inline constexpr Hresult kOutOfMemory = static_cast<Hresult>(0x8007000Eu);  // E_OUTOFMEMORY
 inline constexpr Hresult kQueueFull = static_cast<Hresult>(0x8AC81000u);
 // No result yet, which titles poll for.
@@ -188,9 +193,34 @@ struct Converter {
   void compact_input();
 };
 
+// What XApuEnqueueCommand cost its callers and what the workers did, since
+// this was last asked (process-wide; the log has the same once a minute).
+struct Figures {
+  u64 calls = 0;
+  // Time inside XApuEnqueueCommand on the callers' threads (the title's
+  // mixer thread), and the longest call.
+  double caller_ms = 0;
+  double caller_longest_us = 0;
+  // Commands run on a worker, their time, the longest, and how long a
+  // command was queued before a worker started it.
+  u64 worker_commands = 0;
+  double worker_ms = 0;
+  double worker_longest_us = 0;
+  double wait_mean_us = 0;
+  double wait_longest_us = 0;
+  // XApuDequeueResult said "pending" with commands accepted and not run.
+  u64 pending = 0;
+};
+[[nodiscard]] Figures take_figures() noexcept;
+
 }  // namespace detail
 
 struct Connection;
+
+namespace detail {
+// Whether the connection's commands run on a worker (tests).
+[[nodiscard]] bool on_worker(const Connection* connection) noexcept;
+}  // namespace detail
 
 Hresult XApuConnect(const ConnectInput* input, ConnectOutput* output, Connection** handle);
 Hresult XApuDisconnect(Connection* handle);

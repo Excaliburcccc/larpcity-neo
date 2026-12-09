@@ -109,7 +109,7 @@ std::vector<u8> pattern(usize n, u32 seed) {
 
 std::filesystem::path test_dir() {
   std::error_code ec;
-  const auto d = std::filesystem::current_path(ec) / "larp-dstorage-test";
+  const auto d = check::work_dir() / "larp-dstorage-test";
   std::filesystem::create_directories(d, ec);
   return d;
 }
@@ -306,4 +306,200 @@ TEST(dstorage_store_keys_and_round_trip) {
   char magic[13] = {};
   data.read(magic, 13);
   CHECK(std::string_view(magic, 13) == "larp dstorage");
+}
+
+// ---- a handle of its own for each read (LARP_DSTORAGE_WORKER_HANDLES) and
+// zlib-only results in the store (LARP_DSTORAGE_STORE_ZLIB)
+
+#include "larp/hle/perf_switch.h"
+
+namespace {
+
+struct ForcedSwitch {
+  larp::hle::perfsw::Switch& s;
+  ForcedSwitch(larp::hle::perfsw::Switch& which, bool on) : s(which) { s.force(on); }
+  ~ForcedSwitch() { s.force(std::nullopt); }
+};
+
+std::filesystem::path write_pattern(const wchar_t* name, const std::vector<u8>& data) {
+  const auto path = test_dir() / name;
+  std::ofstream o(path, std::ios::binary | std::ios::trunc);
+  o.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+  return path;
+}
+
+// `threads` readers over `file` at once, each its own offsets: whether every
+// read gave the file's bytes.
+bool read_everywhere(void* file, const std::vector<u8>& data, int threads) {
+  std::atomic<int> wrong{0};
+  std::vector<std::thread> pool;
+  for (int t = 0; t < threads; ++t) {
+    pool.emplace_back([&, t] {
+      std::vector<u8> out(48 * 1024);
+      u32 seed = 1000 + static_cast<u32>(t);
+      for (int k = 0; k < 150; ++k) {
+        seed = seed * 1'664'525u + 1'013'904'223u;
+        const usize size = 1 + (seed >> 8) % out.size();
+        const usize offset = (seed >> 3) % (data.size() - size);
+        if (ds::detail::read_for_tests(file, offset, std::span<u8>(out.data(), size)) != 0 ||
+            std::memcmp(out.data(), data.data() + offset, size) != 0)
+          wrong.fetch_add(1);
+      }
+    });
+  }
+  for (std::thread& t : pool) t.join();
+  return wrong.load() == 0;
+}
+
+}  // namespace
+
+TEST(dstorage_reads_take_a_handle_of_their_own_only_where_the_drive_does_not_seek) {
+  const auto data = pattern(3 * 1024 * 1024 + 123, 21);
+  const auto path = write_pattern(L"handles.bin", data);
+  {
+    // The old path, by the switch: one handle, whatever the drive.
+    const ForcedSwitch off(larp::hle::perfsw::dstorage_worker_handles, false);
+    void* file = ds::detail::open_file_for_tests(path, false);
+    REQUIRE(file != nullptr);
+    CHECK(!ds::detail::side_by_side_for_tests(file));
+    CHECK(read_everywhere(file, data, 6));
+    CHECK(ds::detail::readers_for_tests(file) == 0);
+    ds::detail::release_file_for_tests(file);
+  }
+  const ForcedSwitch on(larp::hle::perfsw::dstorage_worker_handles, true);
+  // A drive that seeks, and one nothing is known of: the old path.
+  for (const std::optional<bool> seeks : {std::optional<bool>(true), std::optional<bool>()}) {
+    void* file = ds::detail::open_file_for_tests(path, seeks);
+    REQUIRE(file != nullptr);
+    CHECK(!ds::detail::side_by_side_for_tests(file));
+    CHECK(read_everywhere(file, data, 4));
+    CHECK(ds::detail::readers_for_tests(file) == 0);
+    ds::detail::release_file_for_tests(file);
+  }
+  // A drive known not to seek: the same bytes (the oracle is the file), from
+  // handles of the reads' own, kept for the next read and no more of them
+  // than there were readers at once.
+  {
+    void* file = ds::detail::open_file_for_tests(path, false);
+    REQUIRE(file != nullptr);
+    CHECK(ds::detail::side_by_side_for_tests(file));
+    std::vector<u8> first(4096);
+    CHECK(ds::detail::read_for_tests(file, 77, first) == 0);
+    CHECK(std::memcmp(first.data(), data.data() + 77, first.size()) == 0);
+    CHECK(ds::detail::readers_for_tests(file) == 1);
+    CHECK(read_everywhere(file, data, 6));
+    const usize handles = ds::detail::readers_for_tests(file);
+    CHECK(handles >= 1 && handles <= 6);
+    CHECK(read_everywhere(file, data, 6));
+    CHECK(ds::detail::readers_for_tests(file) <= 6);
+    // Past the end is still the end.
+    std::vector<u8> past(100);
+    CHECK(ds::detail::read_for_tests(file, data.size() - 10, past) == ds::kEndOfFile);
+    ds::detail::release_file_for_tests(file);
+  }
+  // A file that cannot be opened again (not shared for reading): the reads
+  // go through the one handle and still give the bytes.
+  {
+    void* file = ds::detail::open_file_for_tests(path, false, false);
+    REQUIRE(file != nullptr);
+    CHECK(read_everywhere(file, data, 4));
+    CHECK(!ds::detail::side_by_side_for_tests(file));
+    CHECK(ds::detail::readers_for_tests(file) == 0);
+    ds::detail::release_file_for_tests(file);
+  }
+  // As the title opens it: whatever this drive is, the bytes are the file's,
+  // and the drive's answer decides the path.
+  {
+    void* file = ds::detail::open_file_as_the_title_for_tests(path);
+    REQUIRE(file != nullptr);
+    const std::optional<bool> seeks = ds::detail::seek_penalty_for_tests(path);
+    CHECK(ds::detail::side_by_side_for_tests(file) == (seeks == false));
+    CHECK(read_everywhere(file, data, 6));
+    ds::detail::release_file_for_tests(file);
+  }
+  // The handles are closed with the file: it can be removed.
+  std::error_code ec;
+  CHECK(std::filesystem::remove(path, ec));
+}
+
+// zlib-only requests: with the switch off they are inflated every time and
+// the store is not touched (the old path); with it on the result is kept,
+// the next read is the store's, and the bytes are the same three times.
+TEST(dstorage_zlib_only_results_are_kept_only_when_asked_and_are_the_same_bytes) {
+  namespace st = ds::store;
+  const auto dir = test_dir() / L"store";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  st::open(dir);
+  REQUIRE(st::detail::wait_idle(5000));
+  // The rule alone.
+  using st::detail::Interest;
+  using st::detail::wanted_in;
+  CHECK(wanted_in(true, ds::kZlib, true, false) == Interest::None);
+  CHECK(wanted_in(true, ds::kZlib, true, true) == Interest::Wanted);
+  CHECK(wanted_in(false, ds::kZlib, true, true) == Interest::None);
+  CHECK(wanted_in(true, ds::kZlib | ds::kMemorySource, true, true) == Interest::MemorySource);
+  CHECK(wanted_in(true, ds::kZlib, false, true) == Interest::UnknownFile);
+  CHECK(wanted_in(true, 0, true, true) == Interest::None);
+  for (const bool zlib_too : {false, true}) {
+    CHECK(wanted_in(true, ds::kBcpack, true, zlib_too) == Interest::Wanted);
+    CHECK(wanted_in(true, ds::kBcpack | ds::kZlib, true, zlib_too) == Interest::Wanted);
+  }
+
+  void* f = factory();
+  // A file of this run's own (its identity is its path, size and time).
+  const auto data = pattern(400'000 + GetTickCount() % 1000, GetCurrentProcessId());
+  const auto packed = zlib_stored(data);
+  const auto path = write_pattern(L"zlib-only.bin", packed);
+  void* file = open_file(f, path);
+  void* q = make_queue(f, 16);
+  void* a = status_array(f, 4);
+  ds::Request z = plain(file, 0, static_cast<u32>(packed.size()), nullptr);
+  z.options = ds::kZlib;
+  z.destination_size = static_cast<u32>(data.size());
+  const auto read = [&](u32 index) {
+    std::vector<u8> out(data.size(), 0xEE);
+    ds::Request r = z;
+    r.destination = out.data();
+    enqueue(q, r);
+    enqueue_status(q, a, index);
+    submit(q);
+    CHECK(wait(a, index) == 0);
+    CHECK(st::detail::wait_idle(5000));
+    return out;
+  };
+  const auto store_bytes = [&] {
+    std::error_code e;
+    const auto n = std::filesystem::file_size(dir / L"data-cpp.bin", e);
+    return e ? std::uintmax_t{0} : n;
+  };
+  const auto before = store_bytes();
+  std::vector<u8> off_bytes;
+  {
+    const ForcedSwitch off(larp::hle::perfsw::dstorage_store_zlib, false);
+    off_bytes = read(0);
+    CHECK(store_bytes() == before);
+  }
+  CHECK(off_bytes == data);
+  {
+    const ForcedSwitch on(larp::hle::perfsw::dstorage_store_zlib, true);
+    const std::vector<u8> first = read(1);  // inflated, then kept
+    const auto kept = store_bytes();
+    CHECK(kept >= before + data.size());
+    const std::vector<u8> second = read(2);  // the store's
+    CHECK(store_bytes() == kept);
+    CHECK(first == off_bytes);
+    CHECK(second == off_bytes);
+  }
+  {
+    // Off again: the stored result is not used and nothing is added.
+    const ForcedSwitch off(larp::hle::perfsw::dstorage_store_zlib, false);
+    const auto kept = store_bytes();
+    CHECK(read(3) == off_bytes);
+    CHECK(store_bytes() == kept);
+  }
+  close_queue(q);
+  release(q);
+  release(a);
+  release(file);
 }

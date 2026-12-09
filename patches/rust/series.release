@@ -1,0 +1,29 @@
+# LarpCity Neo's patches on the released Rust source (NVIDIA flavor, 06c7b857), applied in this order by
+# cmake/RustPatches.cmake to a copy of the checkout. One path a line, relative to this folder.
+# README.md here has the rules; design/HYBRID.md lists each patch with its reason and measurement.
+
+# Neo's own: each behind a LARP_NEO_* switch.
+common/0001-pipelines-ahead.patch
+common/0002-card-memory-reserve-trim.patch
+common/0003-card-budget-advisor.patch
+common/0004-no-build-folder.patch
+
+# Fixes merged upstream after the pin, on as upstream has them. 0101, 0103 and 0105 to 0108 are
+# Cache: FULL (one batch: every shader is translated once more at the first start of a build with them).
+upstream/0101-ssr-reciprocal-3251.patch
+upstream/0102-stale-sampler-blobs-2206.patch
+upstream/0103-tiled-shadow-lane-pairs-2586.patch
+upstream/0104-descriptor-sweep-3986.patch
+upstream/0105-black-flicker-2811.patch
+upstream/0106-scoped-keys-3099.patch
+upstream/0107-scoped-keys-3683.patch
+upstream/0108-scoped-keys-3875.patch
+upstream/0109-scoped-keys-3755.patch
+
+# Open (not merged) upstream changes, each OFF behind a switch until it is gated here. Only those whose
+# code is exactly the release's while the switch is off; the others are in series.release-open-extra.
+upstream-open/0201-rt-counts-on-card-2335.patch
+upstream-open/0204-stream-small-reserve-4097.patch
+upstream-open/0206-heap-coalesce-936.patch
+upstream-open/0207-record-priority-3751.patch
+upstream-open/0208-async-pipelines-2673.patch

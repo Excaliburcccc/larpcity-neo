@@ -32,6 +32,7 @@
 #include "larp/formats/xma.h"
 #include "larp/hle/gpu_hooks.h"
 #include "larp/hle/modules/xasync.h"
+#include "larp/hle/sound_class.h"
 
 namespace larp::hle::audio {
 
@@ -830,6 +831,8 @@ DWORD WINAPI decoder_main(void*) {
   thread::set_name("larp XMA decoder");
   // This thread's own priority.
   if (g_decoder_priority != 0) ::SetThreadPriority(::GetCurrentThread(), g_decoder_priority);
+  // After its priority, so the class keeps it (LARP_SOUND_THREADS).
+  sound_class::join("the XMA decoder");
   std::vector<u32> busy;
   for (;;) {
     g_dirty.store(false, std::memory_order_seq_cst);
@@ -925,6 +928,8 @@ bool xma_command(u32 command, const Words& word) {
       }
       break;
     case detail::kAdvanceXmaRead:
+      // The thread that advances a read is the title's mixer (LARP_SOUND_THREADS; once a thread).
+      sound_class::join("the title's mixer thread");
       x.advance_read(word(0).value_or(UINT32_MAX), word(1).value_or(0));
       break;
     default:

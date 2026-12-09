@@ -56,6 +56,55 @@ struct MenuVar {
                                                                                 std::optional<u64> stream,
                                                                                 std::optional<u64> card);
 
+// LARP_RESIDENCY_PRIORITY by the card's memory (design/LESSONS-FROM-LARP.md
+// action 9; larp #1450, #3285, #3764).
+//
+// The layer's residency priorities (render targets and work heaps HIGH,
+// upload and read-back heaps LOW) went on by default upstream with no
+// measurement. On 6 GiB cards users bisected a regression to them: 18.35 fps
+// with them, 21.64 fps with LARP_RESIDENCY_PRIORITY=0 (p95 64.1 -> 53.2 ms,
+// an RTX 3060 6 GB, two rounds). An 8 GiB card measured the other way round
+// (24.9 fps on, 21.8 off), a 7,956 MiB laptop card gained from them, and a
+// 12 GiB card showed no difference. Upstream's #3764 (off under 7 GiB of
+// dedicated memory, unless set) was approved, then closed for #4211: on some
+// 8 GiB AMD cards the host's budget for the process is under 7 GiB, and a
+// rule by the budget is still a draft. So here: the rule of #3764, by the
+// card's dedicated memory, behind LARP_RESIDENCY_BY_CARD (off by default
+// until a 6 GiB card has run Neo's gate both ways); the card, its memory and
+// its budget are said in the log whatever the switch says, so a log shows
+// what the rule would have done.
+inline constexpr u64 kResidencyCardBytes = u64{7} << 30;
+struct Card {
+  std::string name;
+  u32 vendor = 0;
+  u64 dedicated_bytes = 0;
+  // The host's budget for this process on the card now (0: not told).
+  u64 budget_bytes = 0;
+};
+// The first adapter DXGI lists that is not software, which is the one a
+// device made without naming an adapter is on; none if DXGI gives none.
+[[nodiscard]] std::optional<Card> first_card();
+enum class ResidencyChoice : u8 {
+  UserSet,       // the variable is set: never touched
+  SwitchOff,     // LARP_RESIDENCY_BY_CARD is off: nothing is set
+  UnknownCard,   // no card found: nothing is set
+  LowMemoryOff,  // under 7 GiB: LARP_RESIDENCY_PRIORITY=0
+  Left,          // 7 GiB or more: the layer's default stays
+};
+struct ResidencyDecision {
+  ResidencyChoice choice;
+  // Whether LARP_RESIDENCY_PRIORITY=0 is to be set.
+  bool set_off;
+};
+// The rule. `user`: LARP_RESIDENCY_PRIORITY as the environment has it (a
+// value of blanks only counts as not set); `dedicated_bytes`: the card's.
+[[nodiscard]] ResidencyDecision residency_by_card(bool switch_on, std::optional<std::wstring_view> user,
+                                                  std::optional<u64> dedicated_bytes) noexcept;
+// Reads the switch, the variable and the card, sets the variable where the
+// rule says so, and says the decision and the card on stdout and in the log.
+// Before the layer starts (menu_choices calls it).
+void choose_residency_priority();
+
 // `larp config`'s text for the game folder.
 [[nodiscard]] std::string describe_game_dir(const std::optional<Path>& path);
 
@@ -83,6 +132,12 @@ class QuietTitleWatchdog {
   bool stop_ = false;
   std::thread worker_;
 };
+
+// The console's notices (Ctrl+C, Ctrl+Break, its window closed, a logoff, a
+// shutdown), after which the system ends the process without another word:
+// the pads are let go as the release does (gameinput.rs's handler), and the
+// log says how the run ended, so a log that stops is not taken for a crash.
+void report_console_notices();
 
 // Whether `LARP_TITLE_WATCHDOG` (its value, none if unset) asks for it.
 [[nodiscard]] bool title_watchdog_off(std::optional<std::string_view> value) noexcept;

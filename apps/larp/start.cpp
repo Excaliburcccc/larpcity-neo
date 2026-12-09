@@ -11,10 +11,21 @@
 
 #include <windows.h>
 
+#include <dxgi1_6.h>
+
 #include "cli.h"
 #include "larp/core/log.h"
+#include "larp/hle/perf_switch.h"
 #include "larp/hle/runtime.h"
 #include "larp/hle/settings.h"
+
+// (larp/hle/modules/gameinput.h is not for a file that has <windows.h>: its pad names are macros there.)
+namespace larp::hle::gameinput {
+void shutdown();
+}
+
+// first_card() asks DXGI; nothing else of the start does.
+#pragma comment(lib, "dxgi.lib")
 
 namespace larp::app::start {
 
@@ -172,8 +183,98 @@ std::pair<std::optional<u64>, std::optional<u64>> menu_choices_at(const Path& se
   return {stream, card};
 }
 
+ResidencyDecision residency_by_card(bool switch_on, std::optional<std::wstring_view> user,
+                                    std::optional<u64> dedicated_bytes) noexcept {
+  // A value of blanks only is "not set", as the layer's own reader takes it.
+  if (user && !trimmed(*user).empty()) return {ResidencyChoice::UserSet, false};
+  if (!dedicated_bytes) return {ResidencyChoice::UnknownCard, false};
+  const bool low = *dedicated_bytes < kResidencyCardBytes;
+  if (!switch_on) return {ResidencyChoice::SwitchOff, false};
+  return low ? ResidencyDecision{ResidencyChoice::LowMemoryOff, true} : ResidencyDecision{ResidencyChoice::Left, false};
+}
+
+std::optional<Card> first_card() {
+  IDXGIFactory1* factory = nullptr;
+  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || factory == nullptr)
+    return std::nullopt;
+  // The card the layer takes: the high-performance one first (a laptop's
+  // own graphics come first in the plain order, with next to no memory).
+  IDXGIFactory6* by_preference = nullptr;
+  if (FAILED(factory->QueryInterface(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&by_preference))))
+    by_preference = nullptr;
+  const auto next = [&](UINT i, IDXGIAdapter1** adapter) {
+    return by_preference != nullptr
+               ? by_preference->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                           __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(adapter))
+               : factory->EnumAdapters1(i, adapter);
+  };
+  std::optional<Card> found;
+  IDXGIAdapter1* adapter = nullptr;
+  for (UINT i = 0; !found && next(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+    if (adapter == nullptr) break;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+      Card card;
+      card.name = utf8(std::wstring_view(desc.Description, wcsnlen(desc.Description, std::size(desc.Description))));
+      card.vendor = desc.VendorId;
+      card.dedicated_bytes = desc.DedicatedVideoMemory;
+      // What the host lets this process use of it now, for the log: an 8 GiB
+      // card can have less than 7 GiB of budget (why upstream closed #3764).
+      IDXGIAdapter3* newer = nullptr;
+      if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&newer))) &&
+          newer != nullptr) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(newer->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+          card.budget_bytes = info.Budget;
+        newer->Release();
+      }
+      found = std::move(card);
+    }
+    adapter->Release();
+    adapter = nullptr;
+  }
+  if (by_preference != nullptr) by_preference->Release();
+  factory->Release();
+  return found;
+}
+
+void choose_residency_priority() {
+  const bool on = hle::perfsw::residency_by_card.on();
+  const wchar_t* const env = _wgetenv(L"LARP_RESIDENCY_PRIORITY");
+  const std::optional<Card> card = first_card();
+  const ResidencyDecision decision =
+      residency_by_card(on, env ? std::optional<std::wstring_view>(env) : std::nullopt,
+                        card ? std::optional<u64>(card->dedicated_bytes) : std::nullopt);
+  // At the start, before the layer reads the variable (it reads it once).
+  if (decision.set_off) _wputenv_s(L"LARP_RESIDENCY_PRIORITY", L"0");
+  std::string_view what;
+  switch (decision.choice) {
+    case ResidencyChoice::UserSet: what = "LARP_RESIDENCY_PRIORITY is set by the user and left as it is"; break;
+    case ResidencyChoice::UnknownCard: what = "the card's memory is not known; the layer's default is left"; break;
+    case ResidencyChoice::SwitchOff:
+      what = card && card->dedicated_bytes < kResidencyCardBytes
+                 ? "LARP_RESIDENCY_BY_CARD is off; the layer's default is left (with it on, LARP_RESIDENCY_PRIORITY=0 "
+                   "would be set: under 7 GiB)"
+                 : "LARP_RESIDENCY_BY_CARD is off; the layer's default is left (with it on, the same: 7 GiB or more)";
+      break;
+    case ResidencyChoice::LowMemoryOff: what = "under 7 GiB: LARP_RESIDENCY_PRIORITY=0 set for the layer"; break;
+    case ResidencyChoice::Left: what = "7 GiB or more: the layer's default (priorities on) is left"; break;
+  }
+  const std::string line =
+      card ? std::format("residency priority by card size: {}; card \"{}\" vendor {:#06x}, {} MiB dedicated, {} MiB "
+                         "of budget now",
+                         what, card->name, card->vendor, card->dedicated_bytes >> 20, card->budget_bytes >> 20)
+           : std::format("residency priority by card size: {}", what);
+  say("residency      {}", line);
+  log_text(Level::Info, "larp::run", line);
+}
+
 std::pair<std::optional<u64>, std::optional<u64>> menu_choices(const Path& exe, std::optional<u64> stream,
                                                                std::optional<u64> card) {
+  // After the menu's variables below would be too late only for a variable
+  // the menu sets, and it sets none of these two; before anything of the
+  // layer runs either way.
+  choose_residency_priority();
   const Result<Config> cfg = Config::load();
   if (!cfg) return {stream, card};
   const Path title_dir = exe.has_parent_path() ? exe.parent_path() : Path(".");
@@ -219,5 +320,23 @@ QuietTitleWatchdog::~QuietTitleWatchdog() {
 }
 
 bool title_watchdog_off(std::optional<std::string_view> value) noexcept { return value && trimmed(*value) == "0"; }
+
+namespace {
+
+BOOL WINAPI console_notice(DWORD kind) {
+  static constexpr std::string_view kWhat[] = {"Ctrl+C", "Ctrl+Break", "the console window was closed"};
+  const std::string_view what = kind < std::size(kWhat)        ? kWhat[kind]
+                                : kind == CTRL_LOGOFF_EVENT   ? std::string_view("the user logged off")
+                                : kind == CTRL_SHUTDOWN_EVENT ? std::string_view("Windows is shutting down")
+                                                              : std::string_view("a console notice");
+  hle::gameinput::shutdown();
+  log_text(Level::Warn, "larp::run", std::format("ending: {} (the system ends the process now; no crash)", what));
+  log_flush();
+  return FALSE;  // on to the default handler, which ends the process
+}
+
+}  // namespace
+
+void report_console_notices() { SetConsoleCtrlHandler(&console_notice, TRUE); }
 
 }  // namespace larp::app::start

@@ -36,6 +36,9 @@
 #include "larp/hle/modules/dstorage/store.h"
 #include "larp/hle/modules/files.h"
 #include "larp/hle/modules/xasync.h"
+#include "larp/hle/perf_switch.h"
+
+#include <winioctl.h>
 
 namespace larp::hle::dstorage {
 namespace {
@@ -85,16 +88,112 @@ u32 release(Instance<T>* self) {
 
 // Files.
 
+// Whether the drive under `file` pays for seeks (a spinning disk), where
+// reads side by side could cost more seeks than they save; none if the host
+// cannot tell (a network share, a RAM disk without the query).
+std::optional<bool> seek_penalty(HANDLE file) {
+  // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+  std::wstring path(512, L'\0');
+  for (;;) {
+    const DWORD n = GetFinalPathNameByHandleW(file, path.data(), static_cast<DWORD>(path.size()), VOLUME_NAME_GUID);
+    if (n == 0) return std::nullopt;
+    if (n >= path.size()) {
+      path.resize(usize{n} + 1);
+      continue;
+    }
+    path.resize(n);
+    break;
+  }
+  usize end = std::wstring::npos;
+  for (usize i = 0, seen = 0; i < path.size(); ++i) {
+    if (path[i] == L'\\' && ++seen == 4) {
+      end = i;
+      break;
+    }
+  }
+  if (end == std::wstring::npos) return std::nullopt;
+  path.resize(end);
+  // No access is asked for, only the query.
+  const HANDLE volume =
+      CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (volume == INVALID_HANDLE_VALUE) return std::nullopt;
+  STORAGE_PROPERTY_QUERY query{};
+  query.PropertyId = StorageDeviceSeekPenaltyProperty;
+  query.QueryType = PropertyStandardQuery;
+  DEVICE_SEEK_PENALTY_DESCRIPTOR answer{};
+  DWORD size = 0;
+  const BOOL ok = DeviceIoControl(volume, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, &answer, sizeof answer,
+                                  &size, nullptr);
+  CloseHandle(volume);
+  if (ok == 0 || size < sizeof answer) return std::nullopt;
+  return answer.IncursSeekPenalty != FALSE;
+}
+
+// A file the title opened. Every worker read through `handle` at first
+// (the old path, still what LARP_DSTORAGE_WORKER_HANDLES=0 and a drive that
+// seeks get): it is a synchronous handle, and the host serves a synchronous
+// file object's reads one at a time, so workers on one archive waited for
+// each other's reads. Upstream's measurement of the change (larp #3951, an
+// NVMe drive, four cold-cache runs a build): reading a request's source
+// 0.54 -> 0.12 ms, Submit-to-completion p99 329 -> 89 ms. This build's own:
+// larp_hle_bench `storage`, numbers in design/HYBRID.md.
 struct File {
   HANDLE handle = INVALID_HANDLE_VALUE;
   // What the decoded-result store knows it by (none: its size and time
   // could not be read; nothing of it is stored).
   std::optional<store::FileId> id;
+  // Handles the workers read through, each `handle` opened again (a file
+  // object of its own; a duplicated handle would share the one and its
+  // reads would still wait) and given back after its read. Never more than
+  // the workers reading the file at one time; closed with the file.
+  std::mutex readers_mu;
+  std::vector<HANDLE> readers;
+  // No more handles are opened: the switch is off, the drive seeks (or the
+  // host cannot tell), or the host refused to open the file again. A read
+  // that finds `readers` empty goes through `handle`, one at a time as before.
+  std::atomic<bool> no_readers{true};
+
   File() = default;
-  File(HANDLE h, std::optional<store::FileId> i) : handle(h), id(std::move(i)) {}
-  File(File&& o) noexcept : handle(std::exchange(o.handle, INVALID_HANDLE_VALUE)), id(std::move(o.id)) {}
+  // `seeks`: seek_penalty() of the drive under `h`.
+  File(HANDLE h, std::optional<store::FileId> i, std::optional<bool> seeks = std::nullopt)
+      : handle(h), id(std::move(i)), no_readers(!(perfsw::dstorage_worker_handles.on() && seeks == false)) {}
+  // Moved only into its object, before anything reads it.
+  File(File&& o) noexcept
+      : handle(std::exchange(o.handle, INVALID_HANDLE_VALUE)),
+        id(std::move(o.id)),
+        readers(std::move(o.readers)),
+        no_readers(o.no_readers.load(std::memory_order_relaxed)) {}
   ~File() {
+    for (const HANDLE h : readers) CloseHandle(h);
     if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+  }
+
+  // A handle of its own for one read: one given back, else `handle` opened
+  // again; INVALID_HANDLE_VALUE where reads go through `handle`.
+  [[nodiscard]] HANDLE reader() {
+    {
+      const std::lock_guard lock(readers_mu);
+      if (!readers.empty()) {
+        const HANDLE h = readers.back();
+        readers.pop_back();
+        return h;
+      }
+    }
+    if (no_readers.load(std::memory_order_relaxed)) return INVALID_HANDLE_VALUE;
+    const HANDLE h = ReOpenFile(handle, GENERIC_READ, FILE_SHARE_READ, 0);
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+      const DWORD e = GetLastError();
+      if (!no_readers.exchange(true, std::memory_order_relaxed))
+        LARP_LOG(Debug, "dstorage", "dstorage: opening a file again failed; its reads go one at a time",
+                 log_arg("os", static_cast<u32>(e)));
+      return INVALID_HANDLE_VALUE;
+    }
+    return h;
+  }
+
+  void give_back(HANDLE h) {
+    const std::lock_guard lock(readers_mu);
+    readers.push_back(h);
   }
 };
 
@@ -524,7 +623,11 @@ Res<> read_from(const Request& r, std::span<u8> out) {
     std::memcpy(out.data(), r.source, out.size());
     return {};
   }
-  const HANDLE h = file_of(r).handle;
+  File& file = file_of(r);
+  // A handle of this read's own where the file gives one, else the file's.
+  const HANDLE own = file.reader();
+  const HANDLE h = own != INVALID_HANDLE_VALUE ? own : file.handle;
+  Res<> result{};
   usize done = 0;
   while (done < out.size()) {
     const u64 at = r.offset + done;
@@ -535,12 +638,17 @@ Res<> read_from(const Request& r, std::span<u8> out) {
     const DWORD want = static_cast<DWORD>(std::min<usize>(out.size() - done, 1u << 30));
     if (!ReadFile(h, out.data() + done, want, &n, &o)) {
       const DWORD e = GetLastError();
-      return std::unexpected(e == ERROR_HANDLE_EOF ? kEndOfFile : from_win32(e));
+      result = std::unexpected(e == ERROR_HANDLE_EOF ? kEndOfFile : from_win32(e));
+      break;
     }
-    if (n == 0) return std::unexpected(kEndOfFile);
+    if (n == 0) {
+      result = std::unexpected(kEndOfFile);
+      break;
+    }
     done += n;
   }
-  return {};
+  if (own != INVALID_HANDLE_VALUE) file.give_back(own);
+  return result;
 }
 
 Res<> read_into(const Request& r, std::span<u8> out) {
@@ -887,9 +995,13 @@ Hresult open_file(Factory, const wchar_t* path, const Guid* iid, Out out) {
     LARP_LOG(Warn, "dstorage", "dstorage: opening a file failed", log_arg("path", name), log_arg("os", static_cast<u32>(e)));
     return from_win32(e);
   }
-  LARP_LOG(Debug, "dstorage", "dstorage: file opened", log_arg("path", name), log_arg("iid", iid_text(iid)));
+  // Asked only where the answer is used: one query of the volume a file.
+  const std::optional<bool> seeks =
+      perfsw::dstorage_worker_handles.on() ? seek_penalty(static_cast<HANDLE>(handle)) : std::nullopt;
+  LARP_LOG(Debug, "dstorage", "dstorage: file opened", log_arg("path", name), log_arg("iid", iid_text(iid)),
+           log_arg("seek_penalty", std::string_view(!seeks ? "unknown" : *seeks ? "yes" : "no")));
   auto id = store::FileId::of(name, handle);
-  return xgameruntime::put(out, create(kFileVtable.slots, "dstorage file", File(handle, std::move(id))));
+  return xgameruntime::put(out, create(kFileVtable.slots, "dstorage file", File(handle, std::move(id), seeks)));
 }
 
 // (capacity, name, iid, out).
@@ -1105,6 +1217,47 @@ u64 hold_staging_for_tests(bool hold) {
   return s->lanes.staging;
 }
 
+void* open_file_for_tests(const Path& path, std::optional<bool> seeks, bool share) {
+  const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, share ? FILE_SHARE_READ : 0, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return nullptr;
+  return create(kFileVtable.slots, "dstorage file", File(h, std::nullopt, seeks));
+}
+
+void* open_file_as_the_title_for_tests(const Path& path) {
+  void* out = nullptr;
+  return open_file(nullptr, path.c_str(), nullptr, &out) == kOk ? out : nullptr;
+}
+
+void release_file_for_tests(void* file) { release(static_cast<Instance<File>*>(file)); }
+
+Hresult read_for_tests(void* file, u64 offset, std::span<u8> out) {
+  Request r{};
+  r.source = file;
+  r.offset = offset;
+  r.source_size = static_cast<u32>(out.size());
+  r.destination_size = r.source_size;
+  const Res<> read = read_from(r, out);
+  return read ? kOk : read.error();
+}
+
+usize readers_for_tests(void* file) {
+  File& f = static_cast<Instance<File>*>(file)->state;
+  const std::lock_guard lock(f.readers_mu);
+  return f.readers.size();
+}
+
+bool side_by_side_for_tests(void* file) {
+  return !static_cast<Instance<File>*>(file)->state.no_readers.load(std::memory_order_relaxed);
+}
+
+std::optional<bool> seek_penalty_for_tests(const Path& path) {
+  const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+  const std::optional<bool> seeks = seek_penalty(h);
+  CloseHandle(h);
+  return seeks;
+}
+
 usize submitted_reads_for_tests(void* queue_object) {
   Scheduler* s = scheduler();
   if (s == nullptr) return 0;
@@ -1121,6 +1274,9 @@ HleModule module() {
   static constexpr std::string_view kDlls[] = {"xcrdapi.dll"};
   m.dlls = kDlls;
   m.exports = {LARP_HLE_EXPORT(DStorageGetFactory)};
+  // Read, and said in the log, where the start registers the modules.
+  (void)perfsw::dstorage_worker_handles.on();
+  (void)perfsw::dstorage_store_zlib.on();
   return m;
 }
 

@@ -1,18 +1,26 @@
 // See larp/hle/modules/dsp.h.
 #include "larp/hle/modules/dsp.h"
 
+#include <windows.h>
+
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <numbers>
 #include <string>
+#include <thread>
+#include <utility>
 
+#include "larp/core/containers/spsc_ring.h"
 #include "larp/core/log.h"
 #include "larp/hle/modules/xasync.h"
+#include "larp/hle/perf_switch.h"
+#include "larp/hle/worker.h"
 
 // The sums below are computed as written (no fused multiply-add), like the
 // Rust.
@@ -312,10 +320,117 @@ void ConvolutionState::process(std::span<const float> input, std::span<float> ou
 
 }  // namespace convolution
 
+namespace {
+
+constexpr Hresult kFail = static_cast<Hresult>(0x80004005u);  // E_FAIL
+
+// Blocks of one stream a worker may hold at a time (queued or running). The
+// title submits a block a stream every 21.3 ms and reads its result a block
+// later, so one is the steady state and two is a title running ahead; a
+// third waits in XDspSubmitCommand until the worker has caught up, which
+// bounds the queue and its memory whatever the title does.
+constexpr u32 kInFlight = 2;
+
+// What a queued block does when its turn comes.
+enum class JobKind : u8 { Convolve, Silence, Nothing };
+
+// One block for a worker: the stream, its ticket, where the result goes, and
+// the input's samples themselves (the title reuses its buffer, and convolves
+// in place).
+struct Job {
+  Stream* stream;
+  float* output;
+  u64 at;
+  u32 ticket;
+  JobKind kind;
+  float gains[2];
+  float input[kBlockSize];
+};
+
+// What the calls and the worker cost since the figures were last taken.
+struct Figures {
+  // XDspSubmitCommand, on the caller's thread: the title's mixer.
+  Spent caller;
+  // A block on a connection's worker, and from queued to started.
+  Spent worker;
+  Spent waited;
+  // XDspSubmitCommand waited for the worker (a stream's blocks at the bound).
+  std::atomic<u64> held{0};
+  std::atomic<u64> said{0};
+};
+Figures g_figures;
+
+void say_figures() {
+  const u64 now = thread::ticks();
+  u64 last = g_figures.said.load(std::memory_order_relaxed);
+  if (last == 0) {
+    g_figures.said.compare_exchange_strong(last, now, std::memory_order_relaxed);
+    return;
+  }
+  const double seconds = thread::ticks_to_ns(now - last) / 1e9;
+  if (seconds < 60.0 || !g_figures.said.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+  const Spent::Taken caller = g_figures.caller.take();
+  const Spent::Taken worker = g_figures.worker.take();
+  const Spent::Taken waited = g_figures.waited.take();
+  const u64 held = g_figures.held.exchange(0, std::memory_order_relaxed);
+  log_text(Level::Info, "dsp",
+           std::format("audio DSP: {:.0f} s: {} blocks; on the caller's thread {:.2f} ms a second (longest call {:.0f} "
+                       "us); on the worker {:.2f} ms a second over {} blocks (longest {:.0f} us), queued {:.0f} us "
+                       "before starting on average (longest {:.0f} us); a submit waited for the worker {} times",
+                       seconds, caller.count, caller.ms() / seconds, caller.longest_us(), worker.ms() / seconds,
+                       worker.count, worker.longest_us(), waited.mean_us(), waited.longest_us(), held));
+}
+
+}  // namespace
+
+// The worker path (LARP_AUDIO_DECODE_THREAD): a connection's convolution
+// blocks run on one thread of ours.
+//
+// Why: XDspSubmitCommand convolved before it returned, on the title's mixer
+// thread (5.33 ms a quantum). Upstream measured 128 ms of every second there
+// (195 at worst, up to 3.2 ms in one call) at 250 to 705 blocks a second,
+// and 1.9 ms a second with the work moved (larp #2791, #3858). The console's
+// own DSP is hardware beside the CPU and the interface is asynchronous
+// already: a stream's owner reads `Status::completed` a block later.
+//
+// How, and what upstream's reviewers asked for:
+// - One worker a connection and one queue (a single-producer single-consumer
+//   ring made at connect, its slots holding the input's samples): a submit
+//   copies one block and allocates nothing; a stream's blocks run in the
+//   order they were submitted, with no ticket to lose.
+// - The queue is bounded (kInFlight blocks a stream, so max_streams x
+//   kInFlight slots), and there is no pool of spare buffers to grow.
+// - The result is computed into the worker's own block and copied to the
+//   title's buffer under the stream's `out_mu`, only while the stream is not
+//   deactivated: XDspDeactivate sets that under the same lock, so nothing is
+//   written to the title's memory after it returns.
+// - XDspDeactivate waits for the stream's queued blocks (they are dropped
+//   unrun once it is deactivated, so this is at most the block in hand) and
+//   gives up after 5 s, leaving the stream allocated instead of freeing it
+//   under the worker.
+// - A block that throws still completes (E_FAIL, silence).
+// The convolution itself is the inline path's (ConvolutionState::process on
+// the same input samples in the same order), so the two give the same
+// samples: the unit tests run both and compare bit for bit.
+struct Async {
+  explicit Async(usize slots) : jobs(slots) {}
+  SpscRing<Job> jobs;
+  // Callers of XDspSubmitCommand among themselves; the worker never takes it.
+  std::mutex submit_mu;
+  Doorbell bell;
+  // Moves when the worker has finished a block: what a submit at the bound
+  // and XDspDeactivate wait on.
+  std::atomic<u32> progress{0};
+  std::atomic<bool> stop{false};
+  std::thread thread;
+};
+
 struct Dsp {
   u32 max_streams = 0;
   std::mutex lock;
   u32 active = 0;
+  // The worker path; none: blocks are convolved in the call.
+  std::unique_ptr<Async> async;
 };
 
 struct Stream {
@@ -328,9 +443,16 @@ struct Stream {
   // A mono convolution of 1024-frame blocks, computed here; none for every
   // other stream, whose output is silence.
   std::optional<convolution::ConvolutionState> convolution;
+  // The worker path: blocks queued or running; and whether the stream is
+  // deactivated, with the lock a result is written under.
+  std::atomic<u32> in_flight{0};
+  std::mutex out_mu;
+  bool deactivated = false;
 };
 
 namespace {
+
+void work(Dsp* dsp);  // below: a connection's worker
 
 // Whether the CPU convolution reverb is on. Read once, so the command path
 // does not ask the process environment for every block.
@@ -397,14 +519,162 @@ Hresult XDspConnectWithMaximumStreamLimit(void* base, u32 base_length, u32 ir_se
            log_arg("max_channels", max_channels));
   auto* dsp = new Dsp;
   dsp->max_streams = max_streams;
+  if (perfsw::audio_decode_thread.on() && max_streams > 0) {
+    // The queue and the worker; without them (no memory, no thread) the
+    // connection is the inline one.
+    try {
+      dsp->async = std::make_unique<Async>(usize{max_streams} * kInFlight);
+      dsp->async->thread = std::thread(work, dsp);
+    } catch (...) {
+      dsp->async.reset();
+      LARP_LOG(Warn, "dsp",
+               "audio DSP: no worker for this connection (LARP_AUDIO_DECODE_THREAD); its blocks are convolved in "
+               "the title's calls");
+    }
+  }
+  LARP_LOG(Info, "dsp", "audio DSP: where a connection's convolutions run", log_arg("worker", dsp->async != nullptr));
   *out = dsp;
   return kOk;
 }
+
+namespace {
+
+// Publishes a block's completion in the stream's status block, read by title
+// code on other threads: the fence makes the output samples visible before
+// `completed`.
+void complete(Status& status, u32 ticket, Hresult result) noexcept {
+  *static_cast<volatile Hresult*>(&status.result) = result;
+  std::atomic_thread_fence(std::memory_order_release);
+  *static_cast<volatile u32*>(&status.completed) = ticket;
+}
+
+// The connection's worker: each queued block in turn.
+void work(Dsp* dsp) {
+  thread::set_name("larp dsp");
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  Async& async = *dsp->async;
+  // The result before it goes to the title's buffer.
+  const std::unique_ptr<std::array<float, kBlockSize>> out = std::make_unique<std::array<float, kBlockSize>>();
+  const auto run = [&](const Job& job) {
+    const u64 start = thread::ticks();
+    g_figures.waited.add(start - job.at);
+    Stream& stream = *job.stream;
+    Hresult result = kOk;
+    bool computed = false;
+    bool gone;
+    {
+      const std::lock_guard guard(stream.out_mu);
+      gone = stream.deactivated;
+    }
+    // A deactivated stream's blocks are dropped unrun: nobody reads them.
+    if (!gone && job.kind == JobKind::Convolve) {
+      try {
+        stream.convolution->process(std::span<const float>(job.input, kBlockSize), std::span<float>(*out),
+                                    {job.gains[0], job.gains[1]});
+        computed = true;
+      } catch (...) {
+        result = kFail;
+        LARP_LOG_ONCE(Error, "dsp", "audio DSP: a block failed on the worker; it completes with E_FAIL and silence");
+      }
+    }
+    {
+      const std::lock_guard guard(stream.out_mu);
+      if (!stream.deactivated) {
+        if (job.kind == JobKind::Convolve) {
+          if (computed)
+            std::memcpy(job.output, out->data(), kBlockSize * sizeof(float));
+          else
+            std::memset(job.output, 0, kBlockSize * sizeof(float));
+        } else if (job.kind == JobKind::Silence) {
+          std::memset(job.output, 0, static_cast<usize>(stream.frames * stream.channels) * sizeof(float));
+        }
+        complete(stream.status, job.ticket, result);
+      }
+    }
+    // The last touch of the stream: XDspDeactivate may free it from here on.
+    stream.in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    async.progress.fetch_add(1, std::memory_order_acq_rel);
+    thread::wake_all(async.progress);
+    g_figures.worker.add(thread::ticks() - start);
+  };
+  for (;;) {
+    bool ran = false;
+    while (const std::optional<Job> job = async.jobs.pop()) {
+      run(*job);
+      ran = true;
+    }
+    if (ran) say_figures();
+    const u32 seen = async.bell.about_to_sleep();
+    if (const std::optional<Job> job = async.jobs.pop()) {
+      async.bell.awake();
+      run(*job);
+      continue;
+    }
+    if (async.stop.load(std::memory_order_acquire)) {
+      async.bell.awake();
+      return;
+    }
+    async.bell.sleep(seen, 50);
+  }
+}
+
+// Waits for the worker to finish a block, at most `ms`.
+void wait_for_progress(Async& async, u32 seen, u32 ms) noexcept { thread::wait_on(async.progress, seen, ms); }
+
+// XDspSubmitCommand for a convolution stream on the worker path.
+Hresult submit_to_worker(Stream* stream, const Command* command, u32* ticket) {
+  Async& async = *stream->dsp->async;
+  const std::lock_guard lock(async.submit_mu);
+  Job job{};
+  job.stream = stream;
+  job.output = command->output;
+  job.gains[0] = command->gains[0];
+  job.gains[1] = command->gains[1];
+  if (command->output == nullptr) {
+    job.kind = JobKind::Nothing;
+  } else if (command->input != nullptr) {
+    job.kind = JobKind::Convolve;
+    // One block of the title's, per the command.
+    std::memcpy(job.input, command->input, sizeof(job.input));
+  } else {
+    job.kind = JobKind::Silence;
+  }
+  Status& status = stream->status;
+  const u32 next = status.submitted + 1;
+  job.ticket = next;
+  // At the bound the caller waits for the worker, which is running this
+  // stream's earlier blocks or other streams' before them.
+  bool held = false;
+  for (;;) {
+    const u32 seen = async.progress.load(std::memory_order_acquire);
+    if (stream->in_flight.load(std::memory_order_acquire) < kInFlight) {
+      job.at = thread::ticks();
+      stream->in_flight.fetch_add(1, std::memory_order_acq_rel);
+      if (async.jobs.push(job)) break;
+      // Not reached while every stream keeps the bound: the ring has
+      // kInFlight slots a stream.
+      stream->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    if (!std::exchange(held, true)) g_figures.held.fetch_add(1, std::memory_order_relaxed);
+    wait_for_progress(async, seen, 1);
+  }
+  *static_cast<volatile u32*>(&status.submitted) = next;
+  if (ticket != nullptr) *ticket = next;
+  async.bell.ring();
+  return kOk;
+}
+
+}  // namespace
 
 Hresult XDspDisconnect(Dsp* dsp) {
   if (dsp == nullptr) return kInvalidArg;
   // Made by XDspConnectWithMaximumStreamLimit; disconnected once, after its
   // streams.
+  if (dsp->async != nullptr) {
+    dsp->async->stop.store(true, std::memory_order_release);
+    dsp->async->bell.ring();
+    if (dsp->async->thread.joinable()) dsp->async->thread.join();
+  }
   delete dsp;
   return kOk;
 }
@@ -440,7 +710,33 @@ Hresult XDspDeactivate(Stream* stream) {
   // Made by XDspActivate; deactivated once. The connection outlives its
   // streams.
   Dsp* dsp = stream->dsp;
-  delete stream;
+  bool free_it = true;
+  if (dsp->async != nullptr) {
+    Async& async = *dsp->async;
+    {
+      // From here the worker writes nothing more of this stream's to the
+      // title's memory or its status block.
+      const std::lock_guard guard(stream->out_mu);
+      stream->deactivated = true;
+    }
+    // Its queued blocks are dropped as the worker reaches them; the block
+    // in hand finishes. Bounded: a stream freed under the worker is worse
+    // than one left allocated.
+    const u64 until = thread::now_ns() + u64{5'000'000'000};
+    for (;;) {
+      const u32 seen = async.progress.load(std::memory_order_acquire);
+      if (stream->in_flight.load(std::memory_order_acquire) == 0) break;
+      if (thread::now_ns() > until) {
+        free_it = false;
+        LARP_LOG(Error, "dsp",
+                 "audio DSP stream: its blocks were still with the worker 5 s after deactivation; the stream is "
+                 "left allocated");
+        break;
+      }
+      wait_for_progress(async, seen, 1);
+    }
+  }
+  if (free_it) delete stream;
   const std::lock_guard guard(dsp->lock);
   dsp->active -= 1;
   return kOk;
@@ -448,6 +744,13 @@ Hresult XDspDeactivate(Stream* stream) {
 
 Hresult XDspSubmitCommand(Stream* stream, const Command* command, u32* ticket) {
   if (stream == nullptr || command == nullptr) return kInvalidArg;
+  // The caller's time in here is the figure the worker path is for.
+  const SpentScope spent(g_figures.caller);
+  // A convolution stream's blocks all go to the worker where there is one
+  // (also the ones with nothing to convolve, to keep their order); a stream
+  // with nothing to compute, and the dry path, stay here: they cost a copy.
+  if (stream->dsp->async != nullptr && stream->convolution.has_value() && reverb_enabled())
+    return submit_to_worker(stream, command, ticket);
   if (command->output != nullptr) {
     if (stream->convolution.has_value() && command->input != nullptr) {
       // A mono 1024-sample convolution stream: the title gives one block of
@@ -471,12 +774,34 @@ Hresult XDspSubmitCommand(Stream* stream, const Command* command, u32* ticket) {
   // The status block is read by title code on other threads; the fence makes
   // the output samples visible before `completed`.
   *static_cast<volatile u32*>(&status.submitted) = next;
-  *static_cast<volatile Hresult*>(&status.result) = kOk;
-  std::atomic_thread_fence(std::memory_order_release);
-  *static_cast<volatile u32*>(&status.completed) = next;
+  complete(status, next, kOk);
   if (ticket != nullptr) *ticket = next;
+  if (stream->dsp->async == nullptr) say_figures();
   return kOk;
 }
+
+namespace detail {
+
+Figures take_figures() noexcept {
+  const Spent::Taken caller = g_figures.caller.take();
+  const Spent::Taken worker = g_figures.worker.take();
+  const Spent::Taken waited = g_figures.waited.take();
+  Figures f;
+  f.calls = caller.count;
+  f.caller_ms = caller.ms();
+  f.caller_longest_us = caller.longest_us();
+  f.worker_blocks = worker.count;
+  f.worker_ms = worker.ms();
+  f.worker_longest_us = worker.longest_us();
+  f.wait_mean_us = waited.mean_us();
+  f.wait_longest_us = waited.longest_us();
+  f.held = g_figures.held.exchange(0, std::memory_order_relaxed);
+  return f;
+}
+
+bool on_worker(const Dsp* dsp) noexcept { return dsp != nullptr && dsp->async != nullptr; }
+
+}  // namespace detail
 
 namespace {
 constexpr std::string_view kDlls[] = {"chad.dll"};
@@ -493,6 +818,8 @@ HleModule module() {
       LARP_HLE_EXPORT(XDspDeactivate),
       LARP_HLE_EXPORT(XDspSubmitCommand),
   };
+  // Read, and said in the log, where the start registers the modules.
+  (void)perfsw::audio_decode_thread.on();
   return m;
 }
 

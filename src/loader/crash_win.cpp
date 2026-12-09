@@ -34,58 +34,32 @@ std::array<std::string, kSaidLines> g_said;
 usize g_said_first = 0;
 usize g_said_len = 0;
 
-void eprint(std::string_view text) noexcept {
-  std::fwrite(text.data(), 1, text.size(), stderr);
-  std::fflush(stderr);
-}
-
-// The kept lines, one per report line; nothing if another thread holds them
-// (it may be the one that faulted).
-std::string title_output() {
-  std::string out;
-  if (TryAcquireSRWLockExclusive(&g_said_lock) == 0) return out;
-  for (usize i = 0; i < g_said_len; ++i) {
-    out += "  title said: ";
-    out += g_said[(g_said_first + i) % kSaidLines];
-    out += '\n';
-  }
-  ReleaseSRWLockExclusive(&g_said_lock);
-  return out;
-}
-
-void append_to_log(std::string_view text) {
-  const Path* file = g_log.load(std::memory_order_acquire);
-  if (file == nullptr) return;
-  FILETIME ft{};
-  GetSystemTimeAsFileTime(&ft);
-  const u64 ticks = (static_cast<u64>(ft.dwHighDateTime) << 32) | static_cast<u64>(ft.dwLowDateTime);
-  constexpr u64 kUnixEpoch = 116444736000000000ULL;  // 1970 in 100 ns since 1601
-  const u64 now = ticks >= kUnixEpoch ? (ticks - kUnixEpoch) / 10'000'000ULL : 0;
-  const HANDLE f = CreateFileW(file->c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return;
-  const std::string out =
-      std::format("unix time {}, process {}\n{}\n", now, static_cast<u32>(GetCurrentProcessId()), text);
-  DWORD written = 0;
-  WriteFile(f, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
-  CloseHandle(f);
+// A report of something that is no exception, from the calling thread: the
+// text, and for the crash file who noticed and from where.
+void report_text(std::string_view text) noexcept {
+  CONTEXT context{};
+  RtlCaptureContext(&context);
+  ULONG_PTR low = 0, high = 0;
+  GetCurrentThreadStackLimits(&low, &high);
+  detail::Job job;
+  job.text = text;
+  job.context = &context;
+  job.thread = GetCurrentThreadId();
+  job.stack_low = low;
+  job.stack_high = high;
+  job.fatal = true;
+  detail::report(job);
 }
 
 // In place of the Rust panic hook: std::terminate is what ends the process
 // on a failure of ours.
 void on_terminate() {
-  const std::string text = std::format("larp: terminate on thread {}\n{}", thread::current_id(), title_output());
-  eprint(text);
-  append_to_log(text);
+  char text[64];
+  const int n = std::snprintf(text, sizeof text, "larp: terminate on thread %lu", GetCurrentThreadId());
+  report_text(std::string_view(text, n > 0 ? static_cast<usize>(n) : 0));
   if (g_previous_terminate != nullptr) g_previous_terminate();
   std::abort();
 }
-
-// What the vectored handler reports as it happens.
-constexpr DWORD kFatal[6] = {
-    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_PRIV_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_STACK_OVERFLOW,    EXCEPTION_BREAKPOINT,
-};
 
 // The general register numbered `n` as instructions encode it.
 DWORD64& gpr(CONTEXT& context, u8 n) noexcept {
@@ -210,24 +184,7 @@ bool emulate_amd_only(EXCEPTION_POINTERS* info) noexcept {
   return true;
 }
 
-// The bytes at `at` as hex, as many as the longest x86 instruction (15),
-// but none past the end of `at`'s page: the next page may not be mapped.
-// For an instruction the CPU refused, they name it (0f 01 fd is rdpru),
-// which the address alone does not. `at`'s page is readable.
-std::string instruction_bytes(uptr at) {
-  const usize room = 0x1000 - (at & 0xfff);
-  const usize n = room < 15 ? room : 15;
-  const u8* bytes = reinterpret_cast<const u8*>(at);
-  std::string out;
-  for (usize i = 0; i < n; ++i) {
-    if (i != 0) out += ' ';
-    out += std::format("{:02x}", static_cast<u32>(bytes[i]));
-  }
-  return out;
-}
-
-// MSVC's code for a C++ throw, and its magic first parameter.
-constexpr DWORD kCppException = 0xE06D7363u;
+// The magic first parameter of MSVC's C++ throw.
 constexpr uptr kCppMagic = 0x19930520;
 
 // What a C++ throw threw: the decorated name of its type, then its value
@@ -282,147 +239,40 @@ std::optional<std::string> thrown(std::span<const uptr> p) {
   return std::format("{}{}", *first, value);
 }
 
-std::optional<std::string> module_of(uptr address) {
-  HMODULE mod = nullptr;
-  // Looks up the module containing `address`; no reference taken.
-  const BOOL found = GetModuleHandleExW(
-      GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-      reinterpret_cast<LPCWSTR>(address), &mod);
-  if (found == 0) return std::nullopt;
-  wchar_t path[260];
-  const DWORD len = GetModuleFileNameW(mod, path, 260);
-  const std::wstring_view full(path, len);
-  const usize slash = full.rfind(L'\\');
-  const std::wstring_view name = slash == std::wstring_view::npos ? full : full.substr(slash + 1);
-  return std::format("{}+{:#x}", detail::utf8(name), address - reinterpret_cast<uptr>(mod));
-}
-
-// What is at `address`, for an access violation there: nothing, memory
-// reserved but never committed, a guard page, or the protection the access
-// broke (with the module, for an image's pages). Each points at a different
-// cause: a wild pointer, an allocation whose commit failed, a stack
-// overrun, a write to code or constants.
-std::string memory_at(uptr address) {
-  MEMORY_BASIC_INFORMATION info{};
-  // Reads the address space's bookkeeping, not `address` itself.
-  const SIZE_T n = VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof info);
-  if (n == 0) {
-    // Above the process's address space: Windows reports a non-canonical
-    // address as all ones.
-    return "outside the address space";
-  }
-  if (info.State == MEM_FREE) return "nothing mapped there";
-  if (info.State == MEM_RESERVE) return "reserved, never committed";
-  if ((info.Protect & PAGE_GUARD) != 0) return "a guard page";
-  std::string protect;
-  switch (info.Protect & 0xff) {
-    case PAGE_NOACCESS: protect = "no access"; break;
-    case PAGE_READONLY: protect = "read-only"; break;
-    case PAGE_READWRITE: protect = "read-write"; break;
-    case PAGE_WRITECOPY: protect = "copy-on-write"; break;
-    case PAGE_EXECUTE: protect = "execute-only"; break;
-    case PAGE_EXECUTE_READ: protect = "read-execute"; break;
-    case PAGE_EXECUTE_READWRITE: protect = "read-write-execute"; break;
-    case PAGE_EXECUTE_WRITECOPY: protect = "copy-on-write, executable"; break;
-    default: protect = std::format("protection {:#x}", static_cast<u32>(info.Protect)); break;
-  }
-  if (info.Type == MEM_IMAGE) {
-    if (const auto mod = module_of(address)) return std::format("{}, in {}", protect, *mod);
-  }
-  return protect;
-}
-
-std::string access_violation_detail(const EXCEPTION_RECORD& record) {
-  if (record.NumberParameters < 2) {
-    return std::format(" (access violation details unavailable: {} exception parameter(s))",
-                       static_cast<u32>(record.NumberParameters));
-  }
-  const ULONG_PTR* p = record.ExceptionInformation;
-  const char* kind = p[0] == 0 ? "read" : p[0] == 1 ? "write" : "execute";
-  return std::format(" ({} {:#x}: {})", kind, static_cast<u64>(p[1]), memory_at(p[1]));
-}
-
-// See report_unhandled.
-void report(std::string_view what, const EXCEPTION_POINTERS* info, bool to_file) {
-  const char* missing = info == nullptr ? "null exception pointers"
-                        : info->ExceptionRecord == nullptr || info->ContextRecord == nullptr
-                            ? "exception record or context is null"
-                            : nullptr;
-  if (missing != nullptr) {
-    const std::string text = std::format("larp: {}: {}\n", what, missing);
-    eprint(text);
-    if (to_file) append_to_log(text);
-    return;
-  }
-  const EXCEPTION_RECORD& record = *info->ExceptionRecord;
-  const CONTEXT& context = *info->ContextRecord;
-  const DWORD code = record.ExceptionCode;
-  const uptr at = reinterpret_cast<uptr>(record.ExceptionAddress);
-  const ULONG_PTR* p = record.ExceptionInformation;
-  std::string detail_text;
-  if (code == EXCEPTION_ACCESS_VIOLATION) {
-    detail_text = access_violation_detail(record);
-  } else if (code == kCppException && record.NumberParameters >= 4 && p[0] == kCppMagic) {
-    // The record has the four parameters of an MSVC throw.
-    const auto what_thrown = thrown(std::span<const uptr>(p, EXCEPTION_MAXIMUM_PARAMETERS));
-    detail_text = what_thrown ? std::format(" (C++ {} thrown)", *what_thrown)
-                              : std::string(" (C++ exception metadata unavailable)");
-  } else if (code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION) {
-    // The CPU refused the instruction at `at`, so it fetched it.
-    detail_text = std::format(" (code {})", instruction_bytes(at));
-  }
-  // Printed line by line (a fault while unwinding must not lose the lines
-  // before it), and kept for the file.
-  std::string text;
-  const auto line = [&text](std::string l) {
-    l += '\n';
-    eprint(l);
-    text += l;
-  };
-  line(std::format("larp: {} {:#010x} at {}{}", what, static_cast<u32>(code), locate(at), detail_text));
-  line(std::format("  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
-                   static_cast<u64>(context.Rax), static_cast<u64>(context.Rbx), static_cast<u64>(context.Rcx),
-                   static_cast<u64>(context.Rdx), static_cast<u64>(context.Rsi), static_cast<u64>(context.Rdi),
-                   static_cast<u64>(context.Rsp), static_cast<u64>(context.Rbp)));
-  line(std::format("  r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
-                   static_cast<u64>(context.R8), static_cast<u64>(context.R9), static_cast<u64>(context.R10),
-                   static_cast<u64>(context.R11), static_cast<u64>(context.R12), static_cast<u64>(context.R13),
-                   static_cast<u64>(context.R14), static_cast<u64>(context.R15)));
-  {
-    const std::vector<u64> frames = unwind(context);
-    for (usize i = 0; i < frames.size(); ++i) {
-      line(std::format("  #{:<2} {}", i, locate(static_cast<uptr>(frames[i]))));
+// See report_unhandled. `fatal`: the run ends with it. `first_chance`: a
+// handler may still take it, unless detail::early_reason says why not.
+void report(const char* what, const EXCEPTION_POINTERS* info, bool fatal, bool first_chance = false) noexcept {
+  detail::Job job;
+  job.what = what;
+  job.info = info;
+  job.thread = GetCurrentThreadId();
+  job.fatal = fatal;
+  // What only the failing thread can tell: its stack, and for a breakpoint
+  // (a title assertion) its block of the title's thread-local data.
+  ULONG_PTR low = 0, high = 0;
+  GetCurrentThreadStackLimits(&low, &high);
+  if (first_chance && info != nullptr && info->ExceptionRecord != nullptr && info->ContextRecord != nullptr) {
+    const char* const early =
+        detail::early_reason(info->ExceptionRecord->ExceptionCode, *info->ContextRecord, low, high);
+    if (early != nullptr && detail::take_early_report()) {
+      job.early = early;
+      job.fatal = true;
     }
   }
-  // A breakpoint is a title assertion. One of them fires on a pointer read
-  // from the thread's static block (the texture-request job's lists at
-  // +0x188 to +0x1C8): the words there say how wide the write that spoiled
-  // it was.
-  if (code == 0x80000003u) {
+  job.stack_low = low;
+  job.stack_high = high;
+  if (info != nullptr && info->ExceptionRecord != nullptr && info->ExceptionRecord->ExceptionCode == 0x80000003u) {
     if (const auto index = tls::title_tls_index()) {
-      // The thread's TLS array pointer, a plain load.
+      // The thread's TLS array pointer, a plain load. The array has the
+      // title's slot; its block, if the thread has one, is larger than the
+      // words a report reads.
       const uptr array = static_cast<uptr>(__readgsqword(0x58));
-      // The array has the title's slot; its block, if the thread has one,
-      // is larger than the words read.
-      const uptr block = array == 0 ? 0 : *reinterpret_cast<const uptr*>(array + static_cast<uptr>(*index) * 8);
-      if (block != 0) {
-        std::string words;
-        for (uptr offset = 0x180; offset < 0x1D0; offset += 8) {
-          if (!words.empty()) words += ' ';
-          words += std::format("{:#x}", *reinterpret_cast<const u64*>(block + offset));
-        }
-        line(std::format("  the title's thread-local block at {:#x}, +0x180 to +0x1c8: {}", block, words));
-        // (The Rust's `diagnostics` feature adds tls_watch's line here; that
-        // module is not part of this port.)
-      }
+      job.tls_block = array == 0 ? 0 : *reinterpret_cast<const uptr*>(array + static_cast<uptr>(*index) * 8);
+      // (The Rust's `diagnostics` feature adds tls_watch's line here; that
+      // module is not part of this port.)
     }
   }
-  if (to_file) {
-    const std::string said = title_output();
-    eprint(said);
-    text += said;
-    append_to_log(text);
-  }
+  detail::report(job);
 }
 
 // A write to address 0: how the title kills itself on purpose. Its watchdog
@@ -447,6 +297,9 @@ bool stacks_at_kill() noexcept {
 LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
   if (info == nullptr || info->ExceptionRecord == nullptr || info->ContextRecord == nullptr)
     return EXCEPTION_CONTINUE_SEARCH;
+  // A fault of search_cut's own walk (a stack that is not what its unwind
+  // data says): its to take, without a word.
+  if (detail::searching()) return EXCEPTION_CONTINUE_SEARCH;
   // An instruction of the console's CPU this one lacks: emulated, the title
   // goes on.
   if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
@@ -455,13 +308,19 @@ LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
     if (r != 0) return static_cast<LONG>(r);
   }
   if (emulate_amd_only(info)) return EXCEPTION_CONTINUE_EXECUTION;
-  const DWORD code = info->ExceptionRecord->ExceptionCode;
-  for (const DWORD fatal : kFatal) {
-    if (fatal == code) {
-      report("first-chance exception", info, false);
+  switch (classify(info->ExceptionRecord->ExceptionCode)) {
+    case Severity::Quiet:
+      // Raised on purpose and handled (debug output, a C++ throw, a guard
+      // page): reported only if it turns out nobody handles it.
+      break;
+    case Severity::FirstChance:
+      report("first-chance exception", info, false, true);
       if (writes_zero(*info->ExceptionRecord) && stacks_at_kill()) stacks::dump_stacks();
       break;
-    }
+    case Severity::Fatal:
+      // The system ends the process without asking the unhandled filter.
+      report("fatal exception", info, true);
+      break;
   }
   return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -553,7 +412,15 @@ u32 cmp_flags(u64 a, u64 b) noexcept {
 
 std::optional<std::string> thrown(std::span<const uptr> parameters) { return crash::thrown(parameters); }
 
-std::string access_violation_detail(const _EXCEPTION_RECORD& record) { return crash::access_violation_detail(record); }
+const Path* crash_log() noexcept { return g_log.load(std::memory_order_acquire); }
+
+// The kept lines; nothing if another thread holds them (it may be the one
+// that faulted).
+void title_said(void (*put)(void* to, std::string_view line), void* to) noexcept {
+  if (TryAcquireSRWLockExclusive(&g_said_lock) == 0) return;
+  for (usize i = 0; i < g_said_len; ++i) put(to, g_said[(g_said_first + i) % kSaidLines]);
+  ReleaseSRWLockExclusive(&g_said_lock);
+}
 
 bool emulate_amd_only(_EXCEPTION_POINTERS* info) noexcept { return crash::emulate_amd_only(info); }
 
@@ -582,14 +449,12 @@ void log_crashes_to(Path file) {
   g_previous_terminate = std::set_terminate(&on_terminate);
 }
 
-void log_crash(std::string_view text) {
-  const std::string full = std::format("{}\n{}", text, title_output());
-  eprint(full);
-  append_to_log(full);
-}
+void log_crash(std::string_view text) { report_text(text); }
 
 void note_title_output(std::string_view line) {
   if (line.empty()) return;
+  // The title's own crash reporter at work: one comparison a line.
+  if (is_title_reporter_line(line)) detail::title_reporter_said(line);
   AcquireSRWLockExclusive(&g_said_lock);
   if (g_said_len == kSaidLines) {
     g_said[g_said_first].assign(line);
@@ -605,10 +470,16 @@ void report_crashes() {
   // Registers handlers that only read the exception they are given; the
   // title's own filter, once it sets one, takes the place of ours and calls
   // report_unhandled first.
+  start_reports();
   AddVectoredExceptionHandler(0, &handler);
   SetUnhandledExceptionFilter(&unhandled_filter);
   // (The Rust's `diagnostics` feature installs tls_watch here; that module
   // is not part of this port.)
+}
+
+void report_unhandled_at_start() {
+  start_reports();
+  SetUnhandledExceptionFilter(&unhandled_filter);
 }
 
 void report_unhandled(const _EXCEPTION_POINTERS* info) { report("unhandled exception", info, true); }
@@ -675,6 +546,78 @@ void unwind_into(const _CONTEXT& from, uptr low, uptr high, std::vector<u64>& fr
   }
 }
 
+namespace detail {
+
+namespace {
+
+// Frames walked before a search is taken to reach the thread's start.
+constexpr usize kSearchFrames = 512;
+thread_local bool t_searching = false;
+
+// search_cut's walk; a fault of its own reads ends it as not cut.
+bool search_cut_walk(const _CONTEXT& from, uptr low, uptr high) noexcept {
+  __try {
+    alignas(16) CONTEXT context = from;
+    for (usize depth = 0; depth < kSearchFrames; ++depth) {
+      const uptr rsp = static_cast<uptr>(context.Rsp);
+      if (rsp < low || rsp + 8 > high) return false;
+      DWORD64 image = 0;
+      const PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(context.Rip, &image, nullptr);
+      if (entry == nullptr) {
+        if (depth != 0) return true;
+        // `rsp` is inside this thread's stack.
+        context.Rip = *reinterpret_cast<const u64*>(rsp);
+        context.Rsp += 8;
+      } else {
+        // As unwind_into: a frame register that points elsewhere ends the walk.
+        const u8 frame_register = frame_register_of(image, entry);
+        if (frame_register != 0) {
+          const uptr value = static_cast<uptr>(*unwind_register(context, frame_register));
+          if (value < low || value >= high) return false;
+        }
+        PVOID data = nullptr;
+        DWORD64 frame = 0;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, entry, &context, &data, &frame, nullptr);
+      }
+      if (context.Rip == 0) return false;
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+  return false;
+}
+
+}  // namespace
+
+bool searching() noexcept { return t_searching; }
+
+bool search_cut(const _CONTEXT& context, uptr low, uptr high) noexcept {
+  if (t_searching) return false;
+  t_searching = true;
+  const bool cut = search_cut_walk(context, low, high);
+  t_searching = false;
+  return cut;
+}
+
+const char* early_reason(u32 code, const _CONTEXT& context, uptr low, uptr high) noexcept {
+  if (code == 0x80000003u) {
+    return "a breakpoint is a title's assertion, which nothing of the title's takes; its own crash reporter may "
+           "end the process without the unhandled-exception filter being asked";
+  }
+  // No walk here: the thread has a few kilobytes of stack left.
+  if (code == 0xC00000FDu) {
+    return "a stack overflow leaves the thread too little stack for the unhandled-exception filter to run on, "
+           "and nothing takes one";
+  }
+  if (search_cut(context, low, high)) {
+    return "a caller's frame on this thread's stack has no unwind data (a hook that keeps the return address "
+           "aside while the title's function runs), so the system's search for a handler ends there and the "
+           "unhandled-exception filter is not asked";
+  }
+  return nullptr;
+}
+
+}  // namespace detail
+
 void unwind_copy(const _CONTEXT& from, std::span<const u8> copy, usize len, std::vector<u64>& frames) {
   alignas(16) CONTEXT context = from;
   frames.push_back(context.Rip);
@@ -717,9 +660,5 @@ void unwind_copy(const _CONTEXT& from, std::span<const u8> copy, usize len, std:
   }
 }
 
-std::string locate(uptr address) {
-  if (auto mod = module_of(address)) return std::move(*mod);
-  return std::format("{:#x}", address);
-}
 
 }  // namespace larp::crash

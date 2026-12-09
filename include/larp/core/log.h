@@ -110,7 +110,8 @@ struct LogStats {
 };
 [[nodiscard]] LogStats log_stats() noexcept;
 
-// The last `out.size()` bytes written (for crash reports). Returns bytes copied.
+// The last lines written, as many bytes of them as `out` holds (the newest
+// last; the lines are kept in log_ring.h's ring). Returns bytes copied.
 usize log_tail(std::span<char> out) noexcept;
 
 #define LARP_KV(x) ::larp::log_arg(#x, x)

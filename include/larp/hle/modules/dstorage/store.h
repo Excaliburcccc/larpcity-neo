@@ -1,7 +1,9 @@
 // The decoded-result store (port of larp-hle modules/dstorage/store.rs): the
 // bytes a BCPack request with a file source decoded to, kept across runs so
 // that the same request again is a read of the store and a copy, with no
-// inflate and no BCPack decode.
+// inflate and no BCPack decode. With LARP_DSTORAGE_STORE_ZLIB=1 (off by
+// default, larp/hle/perf_switch.h; after larp #3629) a request that only
+// inflates is kept the same way.
 //
 // An entry is keyed by what decides its bytes: the file as the title opened
 // it (path, size, modification time), the source offset and size, the size
@@ -25,7 +27,17 @@
 //
 // One writer thread takes entries from a queue of at most 256 MiB of decoded
 // bytes; a result that does not fit is not stored (counted). The store stops
-// taking entries at `LARP_DSTORAGE_CACHE_GB` of data (256 by default).
+// taking entries at `LARP_DSTORAGE_CACHE_GB` of data (256 by default), or at
+// detail::kMaxEntries entries, whichever comes first: the data cap does not
+// bound the index, which is in memory, and zlib-only results are many and
+// small.
+//
+// zlib-only results and the store's identity: the key already holds the
+// decoding bits, so a zlib-only entry has a key of its own and is never
+// served to a BCPack request of the same place. Nothing an existing key means
+// changes, so the format number and the identity stay: turning the switch on
+// or off empties no store. With it off, zlib-only entries a run with it on
+// left are simply never asked for.
 #pragma once
 
 #include <array>
@@ -101,8 +113,13 @@ class Wanted {
  public:
   // The store's interest in a request: BCPack (with or without zlib) from a
   // file the store can tell apart, while the store is open. zlib alone is
-  // not stored: its inflate is a small part of the time, and a hit would
-  // read more bytes than the source it saves.
+  // not stored by default: a hit reads more bytes than the source it saves
+  // (upstream, one route on a 16-core PC: the store 22 GB against 0.9 GB, the
+  // process's reads 2.2 times the bytes, no frame-time change). With
+  // LARP_DSTORAGE_STORE_ZLIB=1 it is: on a 6-core laptop the title asked for
+  // about 74,000 zlib requests a minute, most of them again, and their
+  // inflate fell from 76 to 26 ms of worker time a frame at 94-98% hits
+  // (larp #3629). detail::wanted_in is the rule.
   [[nodiscard]] static std::optional<Wanted> of(const Request& request, const FileId* file);
 
   // The stored result, checked, if there is one.
@@ -127,6 +144,19 @@ class Wanted {
 void report();
 
 namespace detail {
+// The most entries the index holds in memory, whatever the data cap: an
+// entry is a 48-byte key and a 24-byte place plus the map's node, so the
+// index stays near 100 MiB however small the stored results are (upstream's
+// figure for its own map: under 73 MiB; at its measured 72 KiB a result this
+// many entries are about 63 GiB of data).
+inline constexpr usize kMaxEntries = (usize{1} << 20) / 8 * 7;
+// What the store makes of a request: wanted (served and kept), or why not.
+enum class Interest : u8 { None, MemorySource, UnknownFile, Wanted };
+// The rule of Wanted::of, with the store's state and the switch given: a
+// request that decodes (BCPack; zlib alone only with `zlib_too`), while the
+// store is `open` (being read or serving), from a file the store can tell
+// apart. A plain copy is never wanted.
+[[nodiscard]] Interest wanted_in(bool open, u64 options, bool known_file, bool zlib_too) noexcept;
 [[nodiscard]] u64 fnv(std::span<const u8> bytes) noexcept;
 [[nodiscard]] std::array<u8, kKey> key_of(const FileId& file, const Request& request) noexcept;
 [[nodiscard]] std::array<u8, 32> identity() noexcept;
@@ -141,7 +171,7 @@ bool wait_idle(u32 timeout_ms);
 class Private {
  public:
   enum class Outcome : u8 { Stored, Duplicate, OverCap, Oversized, Failed };
-  Private(const Path& dir, u64 cap);
+  Private(const Path& dir, u64 cap, usize max_entries = kMaxEntries);
   ~Private();
   Private(const Private&) = delete;
   Private& operator=(const Private&) = delete;

@@ -4,6 +4,9 @@
 // The tests of xmem.rs's own test module.
 #include <windows.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <string>
@@ -388,4 +391,101 @@ TEST(xmem_low4g_cushion_is_reserved_below_4g) {
   REQUIRE(block != nullptr);
   CHECK(reinterpret_cast<usize>(block) < (usize{1} << 32));
   xmem::XMemFreeDefault(block, kAlloc32Bit);
+}
+
+// The heap behind XMemAllocDefault (the release's allocator where the
+// program installs it): blocks come from it, each is freed where it came
+// from whatever is in use by then, and the title sees the same blocks
+// either way (alignment, room, contents).
+namespace {
+
+struct CountingHeap {
+  static inline std::atomic<int> allocs{0};
+  static inline std::atomic<int> frees{0};
+  static inline std::atomic<usize> last_size{0};
+  static inline std::atomic<usize> last_align{0};
+  static void* alloc(usize size, usize align) {
+    allocs.fetch_add(1);
+    last_size.store(size);
+    last_align.store(align);
+    return _aligned_malloc(size, align);
+  }
+  static void free(void* block, usize size, usize align) {
+    frees.fetch_add(1);
+    last_size.store(size);
+    last_align.store(align);
+    _aligned_free(block);
+  }
+};
+
+}  // namespace
+
+TEST(xmem_default_blocks_come_from_the_installed_heap_and_go_back_to_their_own) {
+  // A block of the C runtime's, from before a heap is installed or used.
+  xmem::use_installed_default_heap(false);
+  CHECK(!xmem::default_heap_installed());
+  const usize before = xd::heap_bytes();
+  void* const old_block = xmem::XMemAllocDefault(1000, u64{6} << 24);  // 64-byte alignment
+  REQUIRE(old_block != nullptr);
+  std::memset(old_block, 0x11, 1000);
+
+  // Once a process: this test's heap, or the one an earlier run of it left.
+  const bool first = xmem::set_default_heap(xmem::DefaultHeap{&CountingHeap::alloc, &CountingHeap::free});
+  CHECK(!xmem::set_default_heap(xmem::DefaultHeap{&CountingHeap::alloc, &CountingHeap::free}) || !first);
+  CHECK(!xmem::set_default_heap(xmem::DefaultHeap{}));
+  xmem::use_installed_default_heap(true);
+  REQUIRE(xmem::default_heap_installed());
+
+  const int allocs = CountingHeap::allocs.load();
+  const int frees = CountingHeap::frees.load();
+  for (const u64 shift : {u64{0}, u64{4}, u64{6}, u64{12}, u64{16}}) {
+    const usize align = usize{1} << std::max<u64>(shift, 4);
+    void* const block = xmem::XMemAllocDefault(3000, shift << 24);
+    REQUIRE(block != nullptr);
+    CHECK(reinterpret_cast<usize>(block) % align == 0);
+    usize want_size = 0;
+    usize want_align = 0;
+    REQUIRE(xd::layout(3000, shift << 24, &want_size, &want_align));
+    CHECK(CountingHeap::last_size.load() == want_size);
+    CHECK(CountingHeap::last_align.load() == want_align);
+    std::memset(block, 0x22, 3000);
+    CountingHeap::last_size.store(0);
+    xmem::XMemFreeDefault(block, shift << 24);
+    // The heap is given back what it gave: the release's dealloc(ptr, layout).
+    CHECK(CountingHeap::last_size.load() == want_size);
+    CHECK(CountingHeap::last_align.load() == want_align);
+  }
+  CHECK(CountingHeap::allocs.load() == allocs + 5);
+  CHECK(CountingHeap::frees.load() == frees + 5);
+
+  // The old block is still the C runtime's, and is freed there.
+  bool kept = true;
+  for (usize i = 0; i < 1000; ++i) kept = kept && static_cast<const u8*>(old_block)[i] == 0x11;
+  CHECK(kept);
+  xmem::XMemFreeDefault(old_block, u64{6} << 24);
+  CHECK(CountingHeap::frees.load() == frees + 5);
+
+  // The opt-out: new blocks from the C runtime again; one of the installed
+  // heap's allocated before still goes back to it.
+  void* const mine = xmem::XMemAllocDefault(64, 0);
+  REQUIRE(mine != nullptr);
+  xmem::use_installed_default_heap(false);
+  void* const theirs = xmem::XMemAllocDefault(64, 0);
+  REQUIRE(theirs != nullptr);
+  CHECK(CountingHeap::allocs.load() == allocs + 6);
+  xmem::XMemFreeDefault(theirs, 0);
+  CHECK(CountingHeap::frees.load() == frees + 5);
+  xmem::XMemFreeDefault(mine, 0);
+  CHECK(CountingHeap::frees.load() == frees + 6);
+  CHECK(xd::heap_bytes() == before);
+
+  using xmem::system_heap_asked;
+  CHECK(!system_heap_asked(std::nullopt));
+  CHECK(!system_heap_asked(""));
+  CHECK(!system_heap_asked("0"));
+  CHECK(!system_heap_asked("off"));
+  CHECK(system_heap_asked("1"));
+  CHECK(system_heap_asked(" Yes "));
+  // Left as the unit tests' other files expect it: the C runtime's.
+  xmem::use_installed_default_heap(false);
 }

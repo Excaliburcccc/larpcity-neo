@@ -107,7 +107,7 @@ TEST(settings_file_default_text_round_trip) {
 
 TEST(settings_file_disk_round_trip) {
   const std::string text = sfile::default_text();
-  const Path path = std::filesystem::current_path() / "hle5_settings_test.ini";
+  const Path path = check::work_dir() / "hle5_settings_test.ini";
   const auto wrote =
       write_file_atomic(path, std::span<const u8>(reinterpret_cast<const u8*>(text.data()), text.size()));
   CHECK(wrote.has_value());

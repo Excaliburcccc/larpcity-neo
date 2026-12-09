@@ -281,9 +281,8 @@ TEST(app_cli) {
   for (const char* option : {"--stream-budget", "--card-budget"})
     for (const char* value : {"0", "1048577"}) CHECK(!parse_of({"run", "game.exe", option, value}).has_value());
   CHECK(parse_of({"run", "game.exe", "--stream-budget", "1048576", "--card-budget", "1"}).has_value());
-  for (const char* name : {"zip-logs", "nv-profile"}) {
-    cli = parse_of({name});
-    CHECK(cli.has_value() && cli->command == Command::NotPorted && cli->name == name);
-  }
+  CHECK(parse_of({"nv-profile"})->command == Command::NvProfile);
+  CHECK(parse_of({"zip-logs"})->command == Command::ZipLogs);
+  CHECK(!parse_of({"zip-logs", "--output", "elsewhere"}).has_value());
   CHECK(!parse_of({"nvprofile"}).has_value());
 }

@@ -57,7 +57,7 @@ struct Scratch {
   fs::path dir;
   explicit Scratch(const char* name) {
     std::error_code ec;
-    dir = fs::current_path(ec) / name;
+    dir = check::work_dir() / name;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
   }

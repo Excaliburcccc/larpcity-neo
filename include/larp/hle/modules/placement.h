@@ -103,9 +103,21 @@ enum class Mode : u8 {
 
 // Whether `mode` picks one die of a symmetric processor of several: every binding mode of the NVIDIA
 // flavor (the release's placement.rs), `ccd` alone of the AMD flavor (the AMD line's).
-[[nodiscard]] constexpr bool one_domain(Mode mode, bool amd = flavor::kAmd) noexcept {
+//
+// `pin` is LARP_CCD_PIN, the one switch for this choice in both flavors: 1 picks the die and 0 does not,
+// in every mode that binds (`fast`, and `ccd` where it exists); unset, the flavor's rule above stays, so
+// no default changes. It exists to measure the choice on the PC at hand: upstream's evidence is one
+// PC's gain (larp #1214: 22.5-25.5 -> 27.3-30.9 fps) against another's freezes (#1802: 58% more frames
+// of 50 ms or longer), and one machine's result is not a default (design/LESSONS-FROM-LARP.md A.3.14).
+[[nodiscard]] constexpr bool one_domain(Mode mode, bool amd = flavor::kAmd,
+                                        std::optional<bool> pin = std::nullopt) noexcept {
+  if (pin) return *pin && (mode == Mode::Fast || mode == Mode::Ccd);
   return amd ? mode == Mode::Ccd : true;
 }
+
+// LARP_CCD_PIN's value (none: unset): 1, on, true, yes or 0, off, false, no, any case, blanks around it
+// ignored; none for unset, empty and any other word (the last with a warning).
+[[nodiscard]] std::optional<bool> parse_ccd_pin(std::optional<std::string_view> value);
 
 // The processors under the largest third-level cache(s), of those in `fast`
 // (the fastest core class). `caches`: each cache's size and processors.
@@ -114,5 +126,8 @@ enum class Mode : u8 {
 // `one_domain`: then the lowest numbered one is taken alone if it holds all
 // the console's processors, else the union stays.
 [[nodiscard]] u64 largest_cache_mask(std::span<const std::pair<u64, u64>> caches, u64 fast, bool one_domain);
+// How many separate third-level caches of the largest size lie over the processors in `fast`: the dies
+// one_domain chooses among (1: nothing to choose).
+[[nodiscard]] usize largest_cache_domains(std::span<const std::pair<u64, u64>> caches, u64 fast);
 
 }  // namespace larp::hle::placement

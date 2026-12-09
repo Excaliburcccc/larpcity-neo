@@ -173,6 +173,27 @@ namespace detail {
 [[nodiscard]] bool reverb_enabled_value(std::optional<std::string_view> value) noexcept;
 // The dry input in place of the convolution, with the command's gain ramp.
 void dry_passthrough(std::span<const float> input, std::span<float> output, std::array<float, 2> gains);
+
+// What XDspSubmitCommand cost its callers and what the workers did (with
+// LARP_AUDIO_DECODE_THREAD=1, larp/hle/perf_switch.h: a connection's
+// convolutions run on a thread of its own, and `Status::completed` moves
+// when a block is done), since this was last asked. Process-wide; the log
+// has the same once a minute.
+struct Figures {
+  u64 calls = 0;
+  double caller_ms = 0;
+  double caller_longest_us = 0;
+  u64 worker_blocks = 0;
+  double worker_ms = 0;
+  double worker_longest_us = 0;
+  double wait_mean_us = 0;
+  double wait_longest_us = 0;
+  // Submits that waited for the worker (a stream at its bound of blocks).
+  u64 held = 0;
+};
+[[nodiscard]] Figures take_figures() noexcept;
+// Whether the connection's convolutions run on a worker (tests).
+[[nodiscard]] bool on_worker(const Dsp* dsp) noexcept;
 }  // namespace detail
 
 Hresult XDspConnectWithMaximumStreamLimit(void* base, u32 base_length, u32 ir_seconds, u32 max_streams,

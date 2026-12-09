@@ -419,6 +419,15 @@ void files_benches() {
     }
     return acc;
   });
+  // Not in the Rust's table: the release hands such a path to the host as it is (design/HYBRID.md).
+  bench("files.rewrite_with_root short, . and .. resolved (C++ only)", 0, 256, [&] {
+    u64 acc = 0;
+    for (const auto& tail : dotted) {
+      const std::wstring out = f::detail::rewrite_with_root(root, false, tail);
+      acc = path_check(acc, &out);
+    }
+    return acc;
+  });
 }
 
 void descriptor_benches() {

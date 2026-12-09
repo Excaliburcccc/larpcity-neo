@@ -1423,3 +1423,154 @@ TEST(audio_module_table) {
   CHECK(d.serves("chad.dll"));
   CHECK(d.exports.size() == 5);
 }
+
+// ---- dsp on a worker (LARP_AUDIO_DECODE_THREAD, larp/hle/perf_switch.h)
+
+#include <windows.h>
+
+#include <thread>
+
+#include "larp/hle/perf_switch.h"
+
+namespace {
+
+struct DspWorker {
+  explicit DspWorker(bool on) { larp::hle::perfsw::audio_decode_thread.force(on); }
+  ~DspWorker() { larp::hle::perfsw::audio_decode_thread.force(std::nullopt); }
+};
+
+bool dsp_done(const dsp::Status* status, u32 ticket) {
+  for (int k = 0; k < 200'000; ++k) {
+    if (*static_cast<const volatile u32*>(&status->completed) == ticket) return true;
+    if (k > 100) Sleep(0);
+  }
+  return false;
+}
+
+// One session on either path: `streams` convolution streams of different
+// responses, `blocks` blocks each, every stream's input reused in place and
+// its output a buffer of its own (as the title's), read once completed.
+std::vector<float> dsp_session(bool worker, u32 streams, u32 blocks, bool* on_worker) {
+  const DspWorker w(worker);
+  std::vector<float> all;
+  alignas(64) static char memory[0x10000];
+  dsp::Dsp* connection = nullptr;
+  if (!(dsp::XDspConnectWithMaximumStreamLimit(memory, 0x10000, 1, streams, 2, &connection) == 0)) {
+    CHECK(false);
+    return all;
+  }
+  *on_worker = dsp::detail::on_worker(connection);
+  struct One {
+    std::vector<float> ir, in, out;
+    const dsp::Status* status = nullptr;
+    dsp::Stream* stream = nullptr;
+  };
+  std::vector<One> s(streams);
+  u32 seed = 99;
+  const auto next = [&] {
+    seed = seed * 1'664'525u + 1'013'904'223u;
+    return static_cast<float>(static_cast<i32>(seed >> 8) % 10'000) / 10'000.0f;
+  };
+  for (u32 i = 0; i < streams; ++i) {
+    s[i].ir.resize(kN * (1 + i % 3));
+    for (float& x : s[i].ir) x = next() * 0.01f;
+    s[i].in.resize(dsp::kBlockSize);
+    s[i].out.assign(dsp::kBlockSize, 7.0f);
+    const dsp::StreamDesc desc = conv_desc(s[i].ir);
+    if (!(dsp::XDspActivate(connection, &desc, &s[i].status, &s[i].stream) == 0)) {
+    CHECK(false);
+    return all;
+  }
+  }
+  for (u32 b = 0; b < blocks; ++b) {
+    std::vector<u32> tickets(streams);
+    for (u32 i = 0; i < streams; ++i) {
+      for (float& x : s[i].in) x = next();
+      dsp::Command command{};
+      command.gains[0] = 0.25f + 0.05f * static_cast<float>(b % 7);
+      command.gains[1] = 0.25f + 0.05f * static_cast<float>((b + 1) % 7);
+      command.input = s[i].in.data();
+      command.output = b % 5 == 4 ? s[i].in.data() : s[i].out.data();  // now and then in place
+      CHECK(dsp::XDspSubmitCommand(s[i].stream, &command, &tickets[i]) == 0);
+      CHECK(tickets[i] == b + 1);
+      // The input is the title's again at once: the block must not read it later.
+      if (command.output != s[i].in.data()) std::fill(s[i].in.begin(), s[i].in.end(), -3.0f);
+    }
+    for (u32 i = 0; i < streams; ++i) {
+      if (!(dsp_done(s[i].status, tickets[i]))) {
+    CHECK(false);
+    return all;
+  }
+      CHECK(s[i].status->result == 0);
+      const std::vector<float>& from = b % 5 == 4 ? s[i].in : s[i].out;
+      all.insert(all.end(), from.begin(), from.end());
+    }
+  }
+  for (One& one : s) CHECK(dsp::XDspDeactivate(one.stream) == 0);
+  CHECK(dsp::XDspDisconnect(connection) == 0);
+  return all;
+}
+
+}  // namespace
+
+// The oracle: a connection's convolutions on its worker give the inline
+// path's samples bit for bit.
+TEST(dsp_worker_gives_the_inline_path_s_samples_bit_for_bit) {
+  bool inline_on_worker = true;
+  bool worker_on_worker = false;
+  const std::vector<float> inline_path = dsp_session(false, 5, 60, &inline_on_worker);
+  const std::vector<float> worker_path = dsp_session(true, 5, 60, &worker_on_worker);
+  CHECK(!inline_on_worker);
+  CHECK(worker_on_worker);
+  REQUIRE(inline_path.size() == worker_path.size());
+  CHECK(inline_path.size() == usize{5} * 60 * dsp::kBlockSize);
+  CHECK(std::memcmp(inline_path.data(), worker_path.data(), inline_path.size() * sizeof(float)) == 0);
+  // And the samples are a reverb's, not silence.
+  double energy = 0.0;
+  for (const float x : inline_path) energy += static_cast<double>(x) * x;
+  CHECK(energy > 1.0);
+}
+
+// A title that runs ahead (blocks submitted without waiting) is held at the
+// bound and loses nothing; a deactivated stream's buffer is not written
+// after XDspDeactivate returns.
+TEST(dsp_worker_bounds_a_burst_and_writes_nothing_after_deactivation) {
+  const DspWorker w(true);
+  alignas(64) static char memory[0x10000];
+  dsp::Dsp* connection = nullptr;
+  REQUIRE(dsp::XDspConnectWithMaximumStreamLimit(memory, 0x10000, 1, 2, 2, &connection) == 0);
+  REQUIRE(dsp::detail::on_worker(connection));
+  std::vector<float> ir(kN * 3, 0.001f);
+  const dsp::StreamDesc desc = conv_desc(ir);
+  const dsp::Status* status = nullptr;
+  dsp::Stream* stream = nullptr;
+  REQUIRE(dsp::XDspActivate(connection, &desc, &status, &stream) == 0);
+  std::vector<float> in(dsp::kBlockSize, 0.5f), out(dsp::kBlockSize, 0.0f);
+  dsp::Command command{};
+  command.gains[0] = command.gains[1] = 1.0f;
+  command.input = in.data();
+  command.output = out.data();
+  u32 ticket = 0;
+  for (u32 b = 0; b < 200; ++b) CHECK(dsp::XDspSubmitCommand(stream, &command, &ticket) == 0);
+  CHECK(ticket == 200);
+  CHECK(status->submitted == 200);
+  REQUIRE(dsp_done(status, 200));
+  CHECK(status->result == 0);
+  // More blocks, and the stream goes away under them.
+  for (u32 b = 0; b < 2; ++b) CHECK(dsp::XDspSubmitCommand(stream, &command, &ticket) == 0);
+  CHECK(dsp::XDspDeactivate(stream) == 0);
+  std::fill(out.begin(), out.end(), 123.0f);
+  Sleep(30);
+  bool untouched = true;
+  for (const float x : out) untouched = untouched && x == 123.0f;
+  CHECK(untouched);
+  // A stream activated after it works as the first did.
+  REQUIRE(dsp::XDspActivate(connection, &desc, &status, &stream) == 0);
+  CHECK(dsp::XDspSubmitCommand(stream, &command, &ticket) == 0);
+  CHECK(ticket == 1);
+  REQUIRE(dsp_done(status, 1));
+  const dsp::detail::Figures figures = dsp::detail::take_figures();
+  CHECK(figures.worker_blocks >= 200);
+  CHECK(dsp::XDspDeactivate(stream) == 0);
+  CHECK(dsp::XDspDisconnect(connection) == 0);
+}

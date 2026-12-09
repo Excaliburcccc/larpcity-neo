@@ -10,6 +10,11 @@
 // ahead of the title's own) and appended to the crash log, with the title's
 // last debug output, which often states the reason. std::terminate goes to
 // the crash log too.
+//
+// Beyond the Rust: what ends the run also leaves a crash file, and every
+// report is written by a thread of its own, without the heap
+// (crash_report.h). The handler prints the same kinds as they happen
+// (crash_report.h's classify keeps crash.rs's list).
 #pragma once
 
 #include <optional>
@@ -20,6 +25,7 @@
 
 #include "larp/core/base.h"
 #include "larp/core/platform.h"
+#include "larp/loader/crash_report.h"
 
 struct _CONTEXT;
 struct _EXCEPTION_POINTERS;
@@ -27,24 +33,30 @@ struct _EXCEPTION_RECORD;
 
 namespace larp::crash {
 
-// Frames listed per report.
-inline constexpr usize kMaxFrames = 40;
-
 // Also appends every unhandled-exception report and std::terminate to
 // `file`, so a crash can be read after the console is gone. Only the first
 // call counts.
 void log_crashes_to(Path file);
 
 // Appends a failure that is not an exception (the host GPU's) to the crash
-// log, with the title's last debug output, and prints it.
+// log, with the title's last debug output, and prints it. It ends the run:
+// the crash file is written too.
 void log_crash(std::string_view text);
 
 // Keeps a line of the title's debug output for the next crash report (the
-// last 8 are kept).
+// last 8 are kept). A line of the title's own crash reporter is recognised
+// here (crash_report.h).
 void note_title_output(std::string_view line);
 
 // Installs the handlers; call once before running title code.
 void report_crashes();
+
+// The unhandled-exception filter alone, for the start (beyond the Rust,
+// which reports nothing before report_crashes): what nobody handles while
+// the program loads the title, its DLLs and the card's libraries is
+// reported too. The handler that sees every exception first stays where the
+// release installs it, so the start prints no exception that is handled.
+void report_unhandled_at_start();
 
 // For an unhandled-exception filter: reports the exception that is about to
 // end the process, and appends it to the crash log. `info` comes from the

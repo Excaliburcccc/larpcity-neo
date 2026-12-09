@@ -75,7 +75,7 @@ TEST(tls_near_block_is_in_rel32_reach) {
 TEST(relocate_move_data_reaims_every_reference) {
   // A private copy, so patching its code touches nothing the process uses.
   namespace fs = std::filesystem;
-  const fs::path copy = fs::current_path() / "reloc_test_d3d12.dll";
+  const fs::path copy = check::work_dir() / "reloc_test_d3d12.dll";
   std::error_code ec;
   fs::copy_file("C:/Windows/System32/d3d12.dll", copy, fs::copy_options::overwrite_existing, ec);
   REQUIRE(!ec);

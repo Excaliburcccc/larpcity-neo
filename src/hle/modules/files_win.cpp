@@ -112,6 +112,41 @@ std::wstring verbatim(std::wstring_view root, std::wstring_view tail) {
   return out;
 }
 
+// Whether `tail` has a `.` or `..` component, the two the host resolves in a
+// path that is not `\\?\`. (A name of dots and spaces, `.. ` or `...`, it
+// only trims: that one cannot climb.) Asked for every path of a virtual
+// drive, so it only looks: at each dot, which an ordinary path has one of.
+bool has_dot_component(std::wstring_view tail) noexcept {
+  for (usize at = tail.find(L'.'); at != std::wstring_view::npos; at = tail.find(L'.', at + 1)) {
+    if (at != 0 && !is_separator(tail[at - 1])) continue;
+    usize end = at + 1;
+    if (end < tail.size() && tail[end] == L'.') ++end;
+    if (end == tail.size() || is_separator(tail[end])) return true;
+  }
+  return false;
+}
+
+constexpr std::wstring_view kVerbatimUnc = L"\\\\?\\UNC\\";
+
+// `root` and a `tail` with `.` or `..` in it (and no `\\?\` asked for):
+// resolved as `verbatim` resolves them, `..` stopping at the root, and given
+// back in the root's own form where the path is short, so the host reads it
+// as it reads every other short path (a name's trailing dots and spaces are
+// still the host's to take off, and a folder's last separator stays).
+std::wstring resolved(std::wstring_view root, std::wstring_view tail) {
+  std::wstring out = verbatim(root, tail);
+  if (root.starts_with(kVerbatim)) return out;
+  const bool unc = out.starts_with(kVerbatimUnc);
+  const bool folder = is_separator(tail.back()) && out.back() != L'\\';
+  // `\\?\UNC\server` is `\\server`; `\\?\C:\` is `C:\`.
+  const usize prefix = unc ? kVerbatimUnc.size() - 2 : kVerbatim.size();
+  if (out.size() - prefix + (folder ? 1 : 0) >= kLong) return out;
+  if (unc) out.replace(0, kVerbatimUnc.size(), L"\\\\");
+  else out.erase(0, kVerbatim.size());
+  if (folder) out.push_back(L'\\');
+  return out;
+}
+
 // Every title path at trace level, with the host path if rewritten.
 LogSite& path_site() noexcept {
   static LogSite site{"hle.files", "title path: passed to the host", Level::Trace, 20, 0};
@@ -226,8 +261,13 @@ std::optional<std::wstring> narrow_host_path(const char* path) {
 }
 
 std::wstring rewrite_with_root(std::wstring_view root, bool is_verbatim, std::wstring_view tail) {
+  if (is_verbatim) return verbatim(root, tail);
+  // Beyond the release, on purpose (design/HYBRID.md): the release resolves
+  // `.` and `..` only where it writes the long form, and the host, cleaning a
+  // short path up, takes `X:\..\name` above the drive's folder.
+  if (has_dot_component(tail)) [[unlikely]] return resolved(root, tail);
   const bool needs_sep = tail.empty() || !is_separator(tail.front());
-  if (is_verbatim || root.size() + (needs_sep ? 1 : 0) + tail.size() >= kLong) return verbatim(root, tail);
+  if (root.size() + (needs_sep ? 1 : 0) + tail.size() >= kLong) return verbatim(root, tail);
   std::wstring out;
   out.reserve(root.size() + 1 + tail.size());
   out += root;

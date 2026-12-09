@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cwchar>
+#include <format>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@
 #include "larp/hle/modules/d3d12x.h"
 #include "larp/hle/modules/xmem.h"
 #include "larp/hle/settings.h"
+#include "larp/loader/crash.h"
 
 namespace larp::ffi::rust_gpu {
 
@@ -28,8 +30,14 @@ constexpr char kName[] = "Rust larp-gpu (ffi/larp-gpu-ffi)";
 // The layer's `tracing` lines, into the C++ log under their Rust target.
 void log_sink(uint8_t level, const uint8_t* target, size_t target_len, const uint8_t* text, size_t text_len) {
   const Level l = level <= static_cast<uint8_t>(Level::Trace) ? static_cast<Level>(level) : Level::Trace;
-  log_text(l, std::string_view(reinterpret_cast<const char*>(target), target_len),
-           std::string_view(reinterpret_cast<const char*>(text), text_len));
+  const std::string_view from(reinterpret_cast<const char*>(target), target_len);
+  const std::string_view said(reinterpret_cast<const char*>(text), text_len);
+  log_text(l, from, said);
+  // A panic of the layer (log.rs's hook sends its message before the layer
+  // prints it): into the crash log and a crash file, as the release's panic
+  // hook appends it to the crash log. Where the panic reaches the C boundary
+  // the process ends by a fail-fast, which no handler of ours sees.
+  if (is_panic_line(level, from, said)) crash::log_crash(std::format("larp: {}", said));
 }
 
 // ---- hle::d3d12x::GpuEntry ----

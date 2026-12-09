@@ -30,6 +30,11 @@ if(MSVC)
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/W4;/WX;/permissive-;/Zc:__cplusplus;/Zc:preprocessor;/utf-8;/EHsc;/GR-;/wd4324>")
   # 4324: padding from alignas, intended
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+  # No path of the build machine in what is built: `__FILE__`, `std::source_location` and `assert` name a file
+  # from the tree's root (`src\core\log.cpp`), and the program names its .pdb by file name alone, not by the
+  # folder it was linked in. (cmake/RustGpu.cmake does the same for the Rust layer.)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/d1trimfile:${PROJECT_SOURCE_DIR}/>")
+  add_link_options("$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:/PDBALTPATH:%_PDB%>")
 else()
   add_compile_options(-Wall -Wextra -Werror -fno-rtti)
 endif()
@@ -66,7 +71,12 @@ larp_library(larp_formats
   ${LARP_BCPACK_CPP})
 target_link_libraries(larp_formats PUBLIC larp_core)
 
-target_compile_definitions(larp_core PRIVATE LARP_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
+# The tree this binary was built from, for `ensure_outside_repo`'s first rule (a developer's cache folder below
+# the tree). Not in a test release (-DNEO_RELEASE=ON): the path of the build machine does not go into a
+# published program, and the second rule (a `.larp-root` in any folder above) still holds there.
+if(NOT NEO_RELEASE)
+  target_compile_definitions(larp_core PRIVATE LARP_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
+endif()
 
 larp_library(larp_pe
   src/pe/image.cpp)
@@ -100,6 +110,7 @@ larp_library(larp_loader
   src/loader/hooks.cpp
   $<$<PLATFORM_ID:Windows>:src/loader/thunks_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/loader/crash_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/loader/crash_report_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/loader/stacks_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/loader/image_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/loader/threads_win.cpp>
@@ -287,6 +298,10 @@ if(WIN32)
   target_sources(larp PRIVATE apps/larp/prompts.cpp apps/larp/prompts_style.cpp)
   # What `larp run` reads and decides before the title's image is touched (run.rs, main.rs).
   target_sources(larp PRIVATE apps/larp/start.cpp)
+  # `larp nv-profile` (nvprofile.rs).
+  target_sources(larp PRIVATE apps/larp/nvprofile.cpp)
+  # `larp zip-logs` (ziplogs.rs).
+  target_sources(larp PRIVATE apps/larp/ziplogs.cpp)
   target_link_libraries(larp PRIVATE setupapi)
   # The build's name in the log's `larp build` line (the Rust's LARP_BUILD): -DLARP_BUILD=<name>, else
   # `cpp-<commit>` of the checkout when it was configured (build.ps1 configures at every build), else `dev`.
@@ -358,6 +373,7 @@ if(LARP_TESTS)
     tests/unit/loader/tls_relocate_test.cpp
     tests/unit/loader/detour_test.cpp
     tests/unit/loader/crash_test.cpp
+    tests/unit/loader/crash_report_test.cpp
     tests/unit/loader/loader_test.cpp
     tests/unit/pipeline/cache_test.cpp
     tests/unit/hle/hle1_test.cpp
@@ -426,6 +442,18 @@ if(LARP_TESTS)
   # The prompt style's choice and the keys the key caps show.
   target_sources(larp_unit PRIVATE tests/unit/apps/prompts_test.cpp apps/larp/prompts_style.cpp)
   target_sources(larp_unit PRIVATE tests/unit/apps/start_test.cpp apps/larp/start.cpp)
+  # Regressions taken from pull requests of the public repository (larpcity-neo#7, #9, #10), a file each.
+  target_sources(larp_unit PRIVATE tests/unit/hle/script_press_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/hle/async_pending_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/hle/taskqueue_delay_test.cpp)
+  # `.` and `..` in a path of a virtual drive (larpcity-neo#6).
+  target_sources(larp_unit PRIVATE tests/unit/hle/files_paths_test.cpp)
+  # The `exposure` option and the layer's part for it (larpcity-neo#8).
+  target_sources(larp_unit PRIVATE tests/unit/hle/settings_exposure_test.cpp)
+  # `larp zip-logs` on made folders.
+  target_sources(larp_unit PRIVATE tests/unit/apps/ziplogs_test.cpp apps/larp/ziplogs.cpp)
+  # `larp nv-profile` on a driver of the test's own: none reaches nvapi64.dll.
+  target_sources(larp_unit PRIVATE tests/unit/apps/nvprofile_test.cpp apps/larp/nvprofile.cpp)
   add_test(NAME larp_unit COMMAND larp_unit)
 
   add_executable(pe_inspect tools/pe_inspect.cpp)
@@ -659,5 +687,11 @@ endif()
 # The Rust GPU layer behind a C ABI for larp.exe (LARP_RUST_GPU, design/HYBRID.md).
 include(cmake/RustGpu.cmake)
 
+# The mods loader of `larp run` (apps/larp/mods.h), after the Rust source is known.
+include(cmake/Mods.cmake)
+
 # larp_bench, the micro-benchmarks (built on request only).
 include(cmake/Bench.cmake)
+
+# Micro-benchmarks of the runtime's own optimisations (larp/hle/perf_switch.h), built only when asked for.
+include(cmake/HlePerf.cmake)

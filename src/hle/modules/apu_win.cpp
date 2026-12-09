@@ -11,13 +11,19 @@
 #include <deque>
 #include <format>
 #include <malloc.h>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "larp/core/containers/spsc_ring.h"
 #include "larp/core/log.h"
 #include "larp/hle/modules/xasync.h"
+#include "larp/hle/perf_switch.h"
+#include "larp/hle/sound_class.h"
+#include "larp/hle/worker.h"
 
 namespace larp::hle::apu {
 
@@ -125,7 +131,125 @@ void report(const CommandId& id, u32 process, const ApuResult& result) {
                        kind, stream, process, static_cast<u32>(error), bytes, head));
 }
 
+// The bytes of a command of `kind` (what its struct holds); 0 for a kind
+// that is none.
+usize command_size(u32 kind) noexcept {
+  switch (kind) {
+    case kActivate: return sizeof(Activate);
+    case kProcess: return sizeof(Process);
+    case kDeactivate:
+    case kReset:
+    case kNotify: return sizeof(CommandId);
+    default: return 0;
+  }
+}
+
+// What the calls and the worker cost since the figures were last taken
+// (process-wide: a title has one connection of each kind).
+struct Figures {
+  // XApuEnqueueCommand, on the caller's thread: the title's mixer.
+  Spent caller;
+  // A command on a connection's worker, and from queued to started.
+  Spent worker;
+  Spent waited;
+  // XApuDequeueResult answered "pending" while commands were accepted.
+  std::atomic<u64> pending{0};
+  // When the figures were last said in the log (ticks; 0: never).
+  std::atomic<u64> said{0};
+};
+Figures g_figures;
+
+// The figures of the last minute, once a minute while commands come: on a
+// worker where there is one, else on the caller's thread.
+void say_figures() {
+  const u64 now = thread::ticks();
+  u64 last = g_figures.said.load(std::memory_order_relaxed);
+  if (last == 0) {
+    g_figures.said.compare_exchange_strong(last, now, std::memory_order_relaxed);
+    return;
+  }
+  const double seconds = thread::ticks_to_ns(now - last) / 1e9;
+  if (seconds < 60.0 || !g_figures.said.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+  const Spent::Taken caller = g_figures.caller.take();
+  const Spent::Taken worker = g_figures.worker.take();
+  const Spent::Taken waited = g_figures.waited.take();
+  const u64 pending = g_figures.pending.exchange(0, std::memory_order_relaxed);
+  log_text(Level::Info, "larp_hle::modules::apu",
+           std::format("audio decoder: {:.0f} s: {} commands; on the caller's thread {:.2f} ms a second (longest call "
+                       "{:.0f} us); on the worker {:.2f} ms a second over {} commands (longest {:.0f} us), queued "
+                       "{:.0f} us before starting on average (longest {:.0f} us); answered \"pending\" {} times",
+                       seconds, caller.count, caller.ms() / seconds, caller.longest_us(), worker.ms() / seconds,
+                       worker.count, worker.longest_us(), waited.mean_us(), waited.longest_us(), pending));
+}
+
 }  // namespace
+
+// A command as the worker takes it: its struct's bytes (the largest is a
+// process command) and when it was queued.
+struct Queued {
+  u8 bytes[sizeof(Process)];
+  u64 at;
+};
+
+// The worker path (LARP_AUDIO_DECODE_THREAD): the connection's commands run
+// on one thread of ours, in the order they were queued, and their results
+// come out in that order.
+//
+// Why: the title calls XApuEnqueueCommand from its mixer thread, which has
+// 5.33 ms a quantum (187.5 Hz), and each call decoded its packet before it
+// returned. Upstream measured Opus decode at 267 ms of every second on that
+// thread (384 at worst) at 5,000 to 10,500 packets a second, with the
+// quantum rate falling from 187.5 to 159 (119 at worst), which is the
+// crackle; with the work on threads of its own, 3 ms a second and 186.9
+// (larp #2791, #3858). The console's own decoder is hardware beside the CPU:
+// the interface is asynchronous already (XApuDequeueResult may say
+// "pending"), so a result that comes a little later is what a title expects.
+//
+// How, and what upstream's reviewers asked for:
+// - One worker a connection, not a pool. One thread took the whole decode
+//   upstream (it ran on the mixer thread), and with one, a stream's commands
+//   cannot run out of order and results need no reordering: there is no
+//   ticket to lose, and when a command that asked for the event finishes,
+//   every earlier result is out already (no "signalled, but the front of the
+//   queue is not done").
+// - Two single-producer single-consumer rings (commands in, results out),
+//   sized for every command the connection may hold (streams x commands a
+//   stream, which XApuEnqueueCommand enforces), made at connect: a call
+//   allocates nothing, takes no lock the worker takes, and never waits for
+//   the worker. `enqueue_mu` and `dequeue_mu` only keep two title threads
+//   apart on one side of a ring; the worker takes neither.
+// - The order of results is the order of calls: the ring is filled under
+//   `enqueue_mu`, with the count.
+// - A command that throws still gives its result (E_FAIL), so nothing waits
+//   behind it for good.
+// - Disconnect runs what was accepted, then joins: the worker never blocks
+//   on anything but its doorbell, so this ends.
+// - The worker is one thread at THREAD_PRIORITY_HIGHEST: below the mixer's
+//   own TIME_CRITICAL, where this work ran before, and one thread, not six.
+// The stream state, decoders and converters are the inline path's, run by
+// the same function (run_command), so the two give the same bytes: the unit
+// tests run both over the same commands and compare every result and sample.
+struct Async {
+  Async(usize capacity, usize streams)
+      : commands(capacity), results(capacity), queued(std::make_unique<std::atomic<u32>[]>(streams)) {
+    for (usize i = 0; i < streams; ++i) queued[i].store(0, std::memory_order_relaxed);
+  }
+  // Caller to worker, worker to caller.
+  SpscRing<Queued> commands;
+  SpscRing<ApuResult> results;
+  // Callers of XApuEnqueueCommand among themselves; of XApuDequeueResult and
+  // XApuGetResultCount among themselves.
+  std::mutex enqueue_mu;
+  std::mutex dequeue_mu;
+  // Per stream: commands accepted whose results are not dequeued.
+  std::unique_ptr<std::atomic<u32>[]> queued;
+  std::atomic<u32> accepted{0};
+  std::atomic<u32> finished{0};
+  u32 dequeued = 0;  // under dequeue_mu
+  Doorbell bell;
+  std::atomic<bool> stop{false};
+  std::thread thread;
+};
 
 struct Connection {
   u8* memory = nullptr;
@@ -137,6 +261,8 @@ struct Connection {
   usize chunk = 0;
   std::mutex mu;
   State state;
+  // The worker path; none: commands run in the call (the inline path).
+  std::unique_ptr<Async> async;
 };
 
 namespace detail {
@@ -364,6 +490,138 @@ void convert(Stream& stream, const Connection& connection, const Process& comman
 
 constexpr std::string_view kDlls[] = {"xapu.dll"};
 
+// Runs one command (its struct at `command`, of a kind command_size knows)
+// on the connection's streams and fills its result. Both paths run this: the
+// inline one in the call, the worker's on its thread.
+void run_command(Connection& connection, const CommandId& id, const void* command, ApuResult& result) {
+  State& state = connection.state;
+  const usize stream = id.stream;
+  Stream& s = state.streams[stream];
+  switch (id.kind) {
+    case kActivate: {
+      // An activate command is this struct.
+      Activate activate;
+      std::memcpy(&activate, command, sizeof(activate));
+      const u32 channels = activate.channels;
+      const f32 start_pitch = activate.start_pitch;
+      const u32 process_kind = connection.process;
+      LARP_LOG(Debug, "larp_hle::modules::apu", "audio stream activated", LARP_KV(stream), LARP_KV(channels),
+               log_arg("process", process_kind));
+      if (s.active) {
+        result.error = kAlreadyActive;
+      } else if (!s.open(process_kind, channels, start_pitch)) {
+        LARP_LOG(Warn, "larp_hle::modules::apu", "audio decoder: a stream of these channels is not taken",
+                 LARP_KV(stream), LARP_KV(channels), log_arg("process", process_kind));
+        result.error = kInvalidArg;
+      }
+      break;
+    }
+    case kDeactivate: s.close(); break;
+    case kReset:
+      if (s.active) s.reset((id.options & kResetDecoder) != 0);
+      break;
+    case kNotify: break;
+    case kProcess: {
+      // A process command is this struct.
+      Process process_command;
+      std::memcpy(&process_command, command, sizeof(process_command));
+      if (!s.active) {
+        result.error = kInvalidStream;
+      } else if (!s.converter.has_value()) {
+        process(s, connection.options, process_command, state.pcm_scratch, result);
+      } else {
+        convert(s, connection, process_command, state.pcm_scratch, result);
+      }
+      break;
+    }
+    default: break;
+  }
+}
+
+ApuResult fresh_result(const CommandId& id) noexcept {
+  ApuResult result{};
+  result.id = id;
+  result.error = kOk;
+  result.pitch = 1.0f;
+  return result;
+}
+
+// The connection's worker: each queued command in turn, its result out.
+void work(Connection* connection) {
+  thread::set_name("larp apu");
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  Async& async = *connection->async;
+  const auto run = [&](const Queued& queued) {
+    const u64 start = thread::ticks();
+    g_figures.waited.add(start - queued.at);
+    CommandId id;
+    std::memcpy(&id, queued.bytes, sizeof(id));
+    ApuResult result = fresh_result(id);
+    // A command that fails by throwing (no memory for a converter's frames)
+    // still gives a result: the title polls for one per command.
+    try {
+      run_command(*connection, id, queued.bytes, result);
+    } catch (...) {
+      result = fresh_result(id);
+      result.error = kFail;
+      LARP_LOG_ONCE(Error, "larp_hle::modules::apu",
+                    "audio decoder: a command failed on the worker; its result says E_FAIL");
+    }
+    report(id, connection->process, result);
+    // Never full: the ring holds every command the connection may hold.
+    while (!async.results.push(result)) Sleep(0);
+    async.finished.fetch_add(1, std::memory_order_release);
+    if ((id.options & kSignal) != 0 && connection->event != nullptr) SetEvent(connection->event);
+    g_figures.worker.add(thread::ticks() - start);
+  };
+  for (;;) {
+    bool ran = false;
+    while (const std::optional<Queued> queued = async.commands.pop()) {
+      run(*queued);
+      ran = true;
+    }
+    if (ran) say_figures();
+    const u32 seen = async.bell.about_to_sleep();
+    if (const std::optional<Queued> queued = async.commands.pop()) {
+      async.bell.awake();
+      run(*queued);
+      continue;
+    }
+    // Stopped, with everything accepted run.
+    if (async.stop.load(std::memory_order_acquire)) {
+      async.bell.awake();
+      return;
+    }
+    async.bell.sleep(seen, 50);
+  }
+}
+
+// XApuEnqueueCommand on the worker path: the command's bytes into the ring.
+Hresult enqueue_to_worker(Connection* handle, const CommandId& id, const CommandId* command, u32* total) {
+  Async& async = *handle->async;
+  const std::lock_guard lock(async.enqueue_mu);
+  const usize stream = id.stream;
+  if (stream >= handle->state.streams.size()) return kInvalidStream;
+  if (async.queued[stream].load(std::memory_order_acquire) >= handle->per_stream) return kQueueFull;
+  const usize size = command_size(id.kind);
+  if (size == 0) return kInvalidCommand;
+  Queued queued{};
+  // The title's command, in its connection memory or on its stack.
+  std::memcpy(queued.bytes, command, size);
+  queued.at = thread::ticks();
+  async.queued[stream].fetch_add(1, std::memory_order_acq_rel);
+  if (!async.commands.push(queued)) {
+    // Not reached: the per-stream count above bounds the ring.
+    async.queued[stream].fetch_sub(1, std::memory_order_acq_rel);
+    return kQueueFull;
+  }
+  const u32 accepted = async.accepted.fetch_add(1, std::memory_order_acq_rel) + 1;
+  // An optional out parameter.
+  if (total != nullptr) *total = accepted;
+  async.bell.ring();
+  return kOk;
+}
+
 }  // namespace
 
 void set_decoder(const Decoder& decoder) noexcept {
@@ -419,6 +677,21 @@ Hresult XApuConnect(const ConnectInput* input, ConnectOutput* output, Connection
   connection->chunk = chunk;
   connection->state.streams.resize(streams);
   connection->state.queued.assign(streams, 0);
+  if (perfsw::audio_decode_thread.on()) {
+    // The rings and the worker; without them (no memory, no thread) the
+    // connection is the inline one.
+    try {
+      connection->async = std::make_unique<Async>(streams * input->commands_per_stream, streams);
+      connection->async->thread = std::thread(work, connection);
+    } catch (...) {
+      connection->async.reset();
+      LARP_LOG(Warn, "larp_hle::modules::apu",
+               "audio decoder: no worker for this connection (LARP_AUDIO_DECODE_THREAD); its commands run in the "
+               "title's calls");
+    }
+  }
+  LARP_LOG(Info, "larp_hle::modules::apu", "audio decoder: where a connection's commands run",
+           log_arg("worker", connection->async != nullptr));
   output->memory = memory;
   output->result_event = event;
   *handle = connection;
@@ -428,6 +701,13 @@ Hresult XApuConnect(const ConnectInput* input, ConnectOutput* output, Connection
 Hresult XApuDisconnect(Connection* handle) {
   if (handle == nullptr) return kInvalidArg;
   // Made by XApuConnect; disconnected once.
+  if (handle->async != nullptr) {
+    // The worker runs what was accepted (their outputs are in the
+    // connection's memory, freed below), then ends.
+    handle->async->stop.store(true, std::memory_order_release);
+    handle->async->bell.ring();
+    if (handle->async->thread.joinable()) handle->async->thread.join();
+  }
   if (handle->event != nullptr) CloseHandle(handle->event);
   for (Stream& s : handle->state.streams) s.close();
   _aligned_free(handle->memory);
@@ -440,67 +720,49 @@ Hresult XApuEnqueueCommand(Connection* handle, const CommandId* command, u32* to
   // A connection from XApuConnect; every command starts with an id.
   CommandId id;
   std::memcpy(&id, command, sizeof(id));
-  std::lock_guard lock(handle->mu);
-  State& state = handle->state;
-  const usize stream = id.stream;
-  if (stream >= state.streams.size()) return kInvalidStream;
-  if (state.queued[stream] >= handle->per_stream) return kQueueFull;
-  ApuResult result{};
-  result.id = id;
-  result.error = kOk;
-  result.pitch = 1.0f;
-  Stream& s = state.streams[stream];
-  switch (id.kind) {
-    case kActivate: {
-      // An activate command is this struct.
-      Activate activate;
-      std::memcpy(&activate, command, sizeof(activate));
-      const u32 channels = activate.channels;
-      const f32 start_pitch = activate.start_pitch;
-      const u32 process_kind = handle->process;
-      LARP_LOG(Debug, "larp_hle::modules::apu", "audio stream activated", LARP_KV(stream), LARP_KV(channels),
-               log_arg("process", process_kind));
-      if (s.active) {
-        result.error = kAlreadyActive;
-      } else if (!s.open(process_kind, channels, start_pitch)) {
-        LARP_LOG(Warn, "larp_hle::modules::apu", "audio decoder: a stream of these channels is not taken",
-                 LARP_KV(stream), LARP_KV(channels), log_arg("process", process_kind));
-        result.error = kInvalidArg;
-      }
-      break;
-    }
-    case kDeactivate: s.close(); break;
-    case kReset:
-      if (s.active) s.reset((id.options & kResetDecoder) != 0);
-      break;
-    case kNotify: break;
-    case kProcess: {
-      // A process command is this struct.
-      Process process_command;
-      std::memcpy(&process_command, command, sizeof(process_command));
-      if (!s.active) {
-        result.error = kInvalidStream;
-      } else if (!s.converter.has_value()) {
-        process(s, handle->options, process_command, state.pcm_scratch, result);
-      } else {
-        convert(s, *handle, process_command, state.pcm_scratch, result);
-      }
-      break;
-    }
-    default: return kInvalidCommand;
+  // The thread that queues commands is a sound thread of the title's (LARP_SOUND_THREADS; once a thread).
+  sound_class::join("the thread that queues APU commands");
+  // The caller's time in here is the figure the worker path is for.
+  const SpentScope spent(g_figures.caller);
+  if (handle->async != nullptr) return enqueue_to_worker(handle, id, command, total);
+  {
+    std::lock_guard lock(handle->mu);
+    State& state = handle->state;
+    const usize stream = id.stream;
+    if (stream >= state.streams.size()) return kInvalidStream;
+    if (state.queued[stream] >= handle->per_stream) return kQueueFull;
+    if (command_size(id.kind) == 0) return kInvalidCommand;
+    ApuResult result = fresh_result(id);
+    run_command(*handle, id, command, result);
+    report(id, handle->process, result);
+    state.queued[stream] += 1;
+    state.commands += 1;
+    state.results.push_back(result);
+    // An optional out parameter.
+    if (total != nullptr) *total = state.commands;
+    if ((id.options & kSignal) != 0 && handle->event != nullptr) SetEvent(handle->event);
   }
-  report(id, handle->process, result);
-  state.queued[stream] += 1;
-  state.commands += 1;
-  state.results.push_back(result);
-  // An optional out parameter.
-  if (total != nullptr) *total = state.commands;
-  if ((id.options & kSignal) != 0 && handle->event != nullptr) SetEvent(handle->event);
+  say_figures();
   return kOk;
 }
 
 Hresult XApuDequeueResult(Connection* handle, ApuResult* out) {
   if (handle == nullptr || out == nullptr) return kInvalidArg;
+  if (Async* const async = handle->async.get()) {
+    const std::lock_guard lock(async->dequeue_mu);
+    const std::optional<ApuResult> result = async->results.pop();
+    if (!result) {
+      // Accepted and not finished yet: the answer a title polls on.
+      if (async->accepted.load(std::memory_order_acquire) != async->dequeued)
+        g_figures.pending.fetch_add(1, std::memory_order_relaxed);
+      return kPendingResults;
+    }
+    async->queued[result->id.stream].fetch_sub(1, std::memory_order_acq_rel);
+    async->dequeued += 1;
+    // The title passes room for one result.
+    std::memcpy(out, &*result, sizeof(*result));
+    return kOk;
+  }
   std::lock_guard lock(handle->mu);
   State& state = handle->state;
   if (state.results.empty()) return kPendingResults;
@@ -515,11 +777,42 @@ Hresult XApuDequeueResult(Connection* handle, ApuResult* out) {
 
 u32 XApuGetResultCount(Connection* handle, u32* total) {
   if (handle == nullptr) return 0;
+  if (Async* const async = handle->async.get()) {
+    const std::lock_guard lock(async->dequeue_mu);
+    // An optional out parameter.
+    if (total != nullptr) *total = async->dequeued;
+    // Finished and not dequeued (the ring's own count, read on its
+    // consumer's side, is exact for what the worker has put in).
+    return async->finished.load(std::memory_order_acquire) - async->dequeued;
+  }
   std::lock_guard lock(handle->mu);
   // An optional out parameter.
   if (total != nullptr) *total = handle->state.dequeued;
   return static_cast<u32>(handle->state.results.size());
 }
+
+namespace detail {
+
+Figures take_figures() noexcept {
+  const Spent::Taken caller = g_figures.caller.take();
+  const Spent::Taken worker = g_figures.worker.take();
+  const Spent::Taken waited = g_figures.waited.take();
+  Figures f;
+  f.calls = caller.count;
+  f.caller_ms = caller.ms();
+  f.caller_longest_us = caller.longest_us();
+  f.worker_commands = worker.count;
+  f.worker_ms = worker.ms();
+  f.worker_longest_us = worker.longest_us();
+  f.wait_mean_us = waited.mean_us();
+  f.wait_longest_us = waited.longest_us();
+  f.pending = g_figures.pending.exchange(0, std::memory_order_relaxed);
+  return f;
+}
+
+bool on_worker(const Connection* connection) noexcept { return connection != nullptr && connection->async != nullptr; }
+
+}  // namespace detail
 
 HleModule module() {
   HleModule m;
@@ -532,6 +825,9 @@ HleModule module() {
       LARP_HLE_EXPORT(XApuDequeueResult),
       LARP_HLE_EXPORT(XApuGetResultCount),
   };
+  // Read, and said in the log, where the start registers the modules.
+  (void)perfsw::audio_decode_thread.on();
+  (void)perfsw::sound_threads.on();
   return m;
 }
 

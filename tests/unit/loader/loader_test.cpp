@@ -75,8 +75,11 @@ void before_routine(callhook::Regs* regs) {
   g_before_rcx = regs->rcx;
 }
 
-void after_routine_a(u64, u64*) {}
-void after_routine_b(u64, u64*) {}
+// Distinct effects keep these targets distinct under Release /OPT:ICF.
+// Identical empty bodies may share an address, which makes the stub-cache
+// test ask for the same target twice instead of testing two target keys.
+void after_routine_a(u64 value, u64* result) { *result = value; }
+void after_routine_b(u64 value, u64* result) { *result = value + 1; }
 
 usize count_rows(const std::vector<threads::detail::Row>& rows, uptr base) {
   return static_cast<usize>(

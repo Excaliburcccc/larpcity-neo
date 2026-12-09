@@ -45,7 +45,10 @@ namespace detail {
 // its drive. `is_verbatim`: the title's path had the `\\?\` prefix; then, and
 // from the long-path length on (the separator put in counted), the result
 // has that form, with `/`, `.` and `..` resolved here (`..` stops at the
-// root).
+// root). A shorter path is the root and the tail as they are, unless the
+// tail has a `.` or `..` component: those are resolved here as well (the
+// release leaves them to the host, which climbs above the root), and the
+// result keeps the root's own form while it is short.
 [[nodiscard]] std::wstring rewrite_with_root(std::wstring_view root, bool is_verbatim, std::wstring_view tail);
 }  // namespace detail
 

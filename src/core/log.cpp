@@ -1,10 +1,11 @@
 #include "larp/core/log.h"
 
+#include "larp/core/log_ring.h"
+
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 
@@ -43,13 +44,13 @@ struct State {
   std::atomic<bool> stop{false};
   std::thread writer;
   FILE* file = nullptr;
-  // Tail ring for crash reports (writer thread writes, readers copy under lock).
-  std::mutex tail_lock;
-  std::string tail_ring;
-  usize tail_at = 0;
 };
 
 std::atomic<State*> g_state{nullptr};
+
+// The last lines written, for crash reports (log_ring.h): every line goes
+// in where it is written out, with no lock and no allocation.
+constinit LogRing g_ring;
 
 const char* level_name(Level l) noexcept {
   switch (l) {
@@ -205,15 +206,6 @@ std::string format_record(const Record& r, bool json) {
   return out;
 }
 
-void remember_tail(State& st, std::string_view line) {
-  std::lock_guard g(st.tail_lock);
-  if (st.tail_ring.empty()) st.tail_ring.assign(16384, '\0');
-  for (char c : line) {
-    st.tail_ring[st.tail_at] = c;
-    st.tail_at = (st.tail_at + 1) % st.tail_ring.size();
-  }
-}
-
 // Consumes what is ready; returns how many records it wrote.
 usize drain(State& st) {
   usize n = 0;
@@ -226,7 +218,7 @@ usize drain(State& st) {
     ++st.head;
     if (st.file) std::fwrite(line.data(), 1, line.size(), st.file);
     if (st.opt.echo_stderr) std::fwrite(line.data(), 1, line.size(), stderr);
-    remember_tail(st, line);
+    g_ring.note(line);
     st.written.fetch_add(1, std::memory_order_relaxed);
     ++n;
   }
@@ -312,6 +304,7 @@ void log_text(Level level, std::string_view module, std::string_view text) noexc
   }
   if (!st) {
     std::fwrite(line.data(), 1, line.size(), stderr);
+    g_ring.note(line);
     return;
   }
   // One fwrite per line: the C runtime locks the stream for each call, so a
@@ -321,7 +314,7 @@ void log_text(Level level, std::string_view module, std::string_view text) noexc
     std::fflush(st->file);
   }
   if (st->opt.echo_stderr) std::fwrite(line.data(), 1, line.size(), stderr);
-  remember_tail(*st, line);
+  g_ring.note(line);
   st->written.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -375,6 +368,7 @@ void log_emit(LogSite& s, std::span<const LogArg> args) noexcept {
     for (const LogArg& a : args.first(args.size() < kMaxArgs ? args.size() : kMaxArgs)) r.args[r.nargs++] = a;
     const std::string line = format_record(r, false);
     std::fwrite(line.data(), 1, line.size(), stderr);
+    g_ring.note(line);
     return;
   }
   if (sup) st->suppressed.fetch_add(sup, std::memory_order_relaxed);
@@ -422,18 +416,25 @@ LogStats log_stats() noexcept {
 }
 
 usize log_tail(std::span<char> out) noexcept {
-  State* st = g_state.load(std::memory_order_acquire);
-  if (!st || out.empty()) return 0;
-  std::lock_guard g(st->tail_lock);
-  if (st->tail_ring.empty()) return 0;
-  const usize ring = st->tail_ring.size();
-  const usize n = out.size() < ring ? out.size() : ring;
+  if (out.empty()) return 0;
+  // Whole lines from the ring, the newest last; what does not fit is cut
+  // from the front.
+  usize total = 0;
+  g_ring.read([&](u64, std::string_view line) { total += line.size() + 1; });
+  usize skip = total > out.size() ? total - out.size() : 0;
   usize copied = 0;
-  for (usize i = 0; i < n; ++i) {
-    const char c = st->tail_ring[(st->tail_at + ring - n + i) % ring];
-    if (c) out[copied++] = c;
-  }
+  g_ring.read([&](u64, std::string_view line) {
+    for (usize i = 0; i <= line.size(); ++i) {
+      if (skip != 0) {
+        --skip;
+        continue;
+      }
+      if (copied < out.size()) out[copied++] = i < line.size() ? line[i] : '\n';
+    }
+  });
   return copied;
 }
+
+LogRing& log_ring() noexcept { return g_ring; }
 
 }  // namespace larp

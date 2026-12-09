@@ -5,11 +5,13 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <format>
 #include <utility>
 
 #include "larp/core/log.h"
 #include "larp/hle/modules/apu.h"
+#include "larp/hle/modules/xmem.h"
 #include "larp/hle/settings.h"
 
 #if defined(LARP_RUST_GPU)
@@ -82,6 +84,20 @@ void install_runtime() {
   // The settings menu over the game: its panel, status lines and the first-person view.
   install_menu_host();
 #if defined(LARP_RUST_GPU)
+  // XMemAllocDefault's blocks from the bridge's allocator, as the release's (std::alloc::alloc: mimalloc
+  // unless LARP_SYSTEM_HEAP=1 or a build without it). LARP_XMEM_SYSTEM_HEAP=1 keeps the C runtime's heap
+  // for these blocks alone. Before the title runs, so every block of a run comes from one heap.
+  {
+    const char* const asked = std::getenv("LARP_XMEM_SYSTEM_HEAP");
+    const bool system_heap =
+        hle::xmem::system_heap_asked(asked != nullptr ? std::optional<std::string_view>(asked) : std::nullopt);
+    if (!system_heap) hle::xmem::set_default_heap(hle::xmem::DefaultHeap{&larp_rs_alloc, &larp_rs_free});
+    log_text(Level::Info, "larp::run",
+             std::format("XMemAllocDefault: blocks from {} (the bridge's allocator is {}; LARP_XMEM_SYSTEM_HEAP, "
+                         "LARP_SYSTEM_HEAP)",
+                         system_heap ? "the C runtime's heap" : "the bridge's allocator",
+                         larp_rs_heap() == 1 ? "mimalloc" : "the process heap"));
+  }
   hle::apu::set_decoder(hle::apu::Decoder{
       .create = &opus_create,
       .destroy = &larp_rs_opus_free,
@@ -100,6 +116,11 @@ void install_runtime() {
       .sharpen_ask = &larp_rs_sharpen_ask,
       .dlssfg_ask_generator = &larp_rs_dlssfg_ask_generator,
       .cardmem_ask_texture_drop = &larp_rs_cardmem_ask_texture_drop,
+#if defined(LARP_RUST_SRC_RELEASE)
+      // Only the released layer has the part: without it the slot stays empty, and the settings say that
+      // `exposure` has no effect.
+      .exposure_ask = &larp_rs_exposure_ask,
+#endif
   });
 #endif
 }

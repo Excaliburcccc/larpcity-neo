@@ -46,7 +46,7 @@ TEST(pipeline_cache_converts_once_and_keys_on_version) {
   std::error_code ec;
   // Under the temporary folder: a cache inside a source tree is refused (rule #1), and a build folder may be
   // inside the checkout.
-  const Path root = std::filesystem::temp_directory_path(ec) / "larp-pipeline-test";
+  const Path root = check::temp_dir() / "larp-pipeline-test";
   std::filesystem::remove_all(root, ec);
   auto cache = pipeline::Cache::open(root);
   REQUIRE(cache.has_value());
@@ -93,7 +93,7 @@ TEST(pipeline_cache_concurrent_misses_convert_once) {
     }
   };
   std::error_code ec;
-  const Path root = std::filesystem::temp_directory_path(ec) / "larp-pipeline-flight-test";
+  const Path root = check::temp_dir() / "larp-pipeline-flight-test";
   std::filesystem::remove_all(root, ec);
   auto cache = pipeline::Cache::open(root);
   REQUIRE(cache.has_value());

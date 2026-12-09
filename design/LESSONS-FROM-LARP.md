@@ -4,11 +4,11 @@ Analysis only. Nothing in this document is implemented yet.
 
 - **Subject:** the Rust project `larpcity/larp` ("larp (CNF Build)", started by its author CNF), from its
   first import (`1c2a608`, tag `v1c2a608-stock-original`) to `v1.3.0-rc.1` and `main` at `038c34ec`.
-- **Reader:** agents working on LarpCity Neo (`F:\larpcitycpp`).
-- **Sources:** the local read-only clone `F:\larp-next\wt` (commit shas below are from it), the released
-  source `F:\larpcitycpp-build\rel-src` (`06c7b857`, `v1.2.6-rc.2`), the AMD line
-  `F:\larpcitycpp-build\amd-src`, the GitHub tracker of `larpcity/larp` (PR and issue numbers written `#N`),
-  the release notes, and Neo's own run notes (`F:\larpcitycpp-run\VISUAL-TEST-2.md`).
+- **Reader:** agents working on LarpCity Neo (`<source tree>`).
+- **Sources:** the local read-only clone `<dev machine>\larp-next\wt` (commit shas below are from it), the released
+  source `<build root>\rel-src` (`06c7b857`, `v1.2.6-rc.2`), the AMD line
+  `<build root>\amd-src`, the GitHub tracker of `larpcity/larp` (PR and issue numbers written `#N`),
+  the release notes, and Neo's own run notes (`<run notes>\VISUAL-TEST-2.md`).
 - **Related:** `design/PERF-ROADMAP.md` covers structural D3D12 techniques from outside research. This
   document covers only what larp itself proved, and how. `design/ARCHITECTURE.md` §8.4 already specifies the
   A/B harness (`tools/abperf`) that part (b) asks for.
@@ -322,7 +322,7 @@ How CNF and the maintainers worked, turned into rules for Neo agents. Each rule 
 ### B.4 Measuring
 
 - [ ] **Same install, same cache, same save, same route.** Scripted drives, not free play.
-- [ ] **Interleave: ABBA.** The release gate runs old, new, new, old (`F:\larp-v125\rc126rc2\gate.sh`);
+- [ ] **Interleave: ABBA.** The release gate runs old, new, new, old (`<dev machine>\larp-v125\rc126rc2\gate.sh`);
       #2233 used ABBA medians with N=5; #2392 used 20 interleaved runs and reported p-values.
 - [ ] **Report these numbers:** median fps, 10th-percentile fps, 1% low, draws per second, longest stall,
       errors, `shader_cache_misses`, `created_without_blob`.
@@ -383,7 +383,7 @@ How CNF and the maintainers worked, turned into rules for Neo agents. Each rule 
 ## What still hurts in the latest release, and who owns it
 
 From the open tracker on 12-09 (backlog index #2714 and the umbrella issues), the `v1.2.6-rc.2` notes
-(`F:\larp-v125\rc126rc2\notes.md`) and the maintainers' own drives. "Owner" is where the code runs in Neo:
+(`<dev machine>\larp-v125\rc126rc2\notes.md`) and the maintainers' own drives. "Owner" is where the code runs in Neo:
 **C++** (Neo can fix it directly) or **Rust** (the linked GPU layer or translator; Neo fixes it by taking or
 carrying a patch).
 
@@ -406,10 +406,10 @@ carrying a patch).
 | 15 | Access violations in title code (#3283) | Minutes to hours | One family fixed (#709, in `06c7b857`); others unknown | **C++** loader hooks for the known one |
 | 16 | Black and flickering objects (#433) | 0 wrong reads in 5 captures with the fix | Yes, fixed by #2811 on `main` | **Rust**; not in `06c7b857`, so **Neo has this bug today** |
 
-Neo's own state on top of this (`F:\larpcitycpp-run\VISUAL-TEST-2.md`, not a like-for-like route): median
+Neo's own state on top of this (`<run notes>\VISUAL-TEST-2.md`, not a like-for-like route): median
 19.4–20.6 fps against 20.7–21.9 for the Rust builds, but 10th percentile 13.6–16.3 against 18.8–19.7, and
 2–3 stalls over 1 s against 0–1. The ABBA gate against `v1.2.6-rc.2` is prepared but has not run
-(`F:\larp-v125\neo-bench\PENDING.txt`). Until it runs, nobody knows whether Neo's C++ runtime is slower.
+(`<dev machine>\larp-v125\neo-bench\PENDING.txt`). Until it runs, nobody knows whether Neo's C++ runtime is slower.
 
 ## (c) Ranked actions for Neo
 
@@ -419,7 +419,7 @@ a day, M is days, L is more.
 
 | # | Action | Expected gain | Quality impact | Effort | Risk | Files | How to measure |
 |---|---|---|---|---|---|---|---|
-| 1 | **Run the pending ABBA gate, and make it the rule.** Neo, rc.2, rc.2, Neo; 3-minute scripted drives; same package and caches. Then vendor Tracy and build `tools\abperf` (`design/ARCHITECTURE.md` §8.4). | No gain by itself. Every item below needs it, and it answers whether the 10th-percentile gap above is real | None | S to run, M for the tools | Low | `F:\larp-v125\neo-bench\neo-gate.sh`; `include\larp\core\prof.h`; `tools\abperf` (new) | The gate's own table: median, 10th percentile, 1% low, draws per second, longest in-world stall, `shader_cache_misses=0` |
+| 1 | **Run the pending ABBA gate, and make it the rule.** Neo, rc.2, rc.2, Neo; 3-minute scripted drives; same package and caches. Then vendor Tracy and build `tools\abperf` (`design/ARCHITECTURE.md` §8.4). | No gain by itself. Every item below needs it, and it answers whether the 10th-percentile gap above is real | None | S to run, M for the tools | Low | `<dev machine>\larp-v125\neo-bench\neo-gate.sh`; `include\larp\core\prof.h`; `tools\abperf` (new) | The gate's own table: median, 10th percentile, 1% low, draws per second, longest in-world stall, `shader_cache_misses=0` |
 | 2 | **Port `nv-profile`, the start-up advisor and the shader-heap log line.** Also detect a driver profile that names the exe by full path, which overrides the one `nv-profile` writes. | Stability, the largest crash family. Reports: 15 s → 90 minutes clean; 43 minutes clean at 1024 MiB on a laptop card. Not a cure for all cases | None | M | Low | `apps\larp\main.cpp`, `apps\larp\cli.cpp` (the command is listed as not ported), new `apps\larp\nvprofile.cpp`; `src\gpu\nvapi_win.cpp` | `play.log` shows `nvidia shader heap: 2048 MiB, from the driver profile`; device removals per soak hour before and after on a PC at the 512 MiB default |
 | 3 | **Port `zip-logs` and make diagnostic switches reach the program.** Neo's launcher must pass `LARP_D3D12_DRED` and similar through. | No fps. Without it Neo cannot use larp's diagnosis method on user reports | None | S–M | Low | `apps\larp\cli.cpp`, new `apps\larp\ziplogs.cpp`; the package's `launch.ps1` | A report archive from a test PC contains `play.log`, settings and controls files with profile paths masked |
 | 4 | **Take the audio work off the title's mixer thread** (upstream #2791 / #3858, both still under review). Decode Opus and run the reverb convolution on a worker, one quantum ahead. | Proven upstream: 395 → 5 ms a second on the mixer thread; quantum rate 159.3 → 186.9 of 187.5; dropouts 105 a minute → 0 in one Linux A/B | None intended. The output must be sample-identical to the synchronous path; ship behind one switch, default on only after that check | M | Medium: ordering and latency. Upstream reviewers asked for changes twice | `src\hle\modules\apu_win.cpp`, `src\hle\modules\dsp_win.cpp` | Time on the mixer thread per second and the mixer's quantum rate (add both as log figures first); `tools\apu_smoke.cpp` extended to compare the two paths' output |

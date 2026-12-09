@@ -2,8 +2,11 @@
 // bookkeeping, and exports called directly. No title is loaded.
 #include "check.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -18,6 +21,7 @@
 #include "larp/hle/modules/kernel.h"
 #include "larp/hle/modules/placement.h"
 #include "larp/hle/modules/waits.h"
+#include "larp/hle/perf_switch.h"
 #include "larp/hle/registry.h"
 #include "larp/hle/resolver.h"
 #include "larp/hle/runtime.h"
@@ -687,14 +691,104 @@ TEST(hle1_console_timers_are_winmm_s_and_outlive_another_caller) {
   const u32 after = hle::runtime::timer_resolution_100ns();
   CHECK(after != 0);
   CHECK(after <= 10'500);
-  // And a 1 ms sleep is one: far from a 15.6 ms tick, on average.
+  // And a 1 ms sleep is one, far from a 15.6 ms tick. Each sleep is timed by
+  // itself and the lower quartile is what is held against the bound, not the
+  // mean: on a busy machine a sleep ends late by however long the thread
+  // waits for a processor, and a few such sleeps took the mean past the
+  // bound with the timer as fine as it should be. Load only ever lengthens a
+  // sleep, while on a coarse tick every sleep after the first lasts a whole
+  // tick (14 ms and more, #14's regression): there no more than one of the
+  // 21 samples is short, so the sixth shortest still shows it.
   LARGE_INTEGER f{};
-  LARGE_INTEGER a{};
-  LARGE_INTEGER b{};
   ::QueryPerformanceFrequency(&f);
-  ::QueryPerformanceCounter(&a);
-  for (int i = 0; i < 20; ++i) ::Sleep(1);
-  ::QueryPerformanceCounter(&b);
-  const double mean_ms = static_cast<double>(b.QuadPart - a.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart) / 20.0;
-  CHECK(mean_ms < 12.0);
+  std::array<double, 21> ms{};
+  for (double& one : ms) {
+    LARGE_INTEGER a{};
+    LARGE_INTEGER b{};
+    ::QueryPerformanceCounter(&a);
+    ::Sleep(1);
+    ::QueryPerformanceCounter(&b);
+    one = static_cast<double>(b.QuadPart - a.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart);
+  }
+  std::nth_element(ms.begin(), ms.begin() + 5, ms.end());
+  const double lower_quartile_ms = ms[5];
+  CHECK(lower_quartile_ms < 12.0);
+}
+
+// LARP_CCD_PIN: unset, the flavor's rule (no default changed); set, the one
+// answer in both flavors for the modes that bind.
+TEST(hle1_placement_ccd_pin_switch) {
+  namespace placement = hle::placement;
+  using placement::Mode;
+  using placement::one_domain;
+  // Unset: as before the switch, for every mode and flavor.
+  for (const Mode mode : {Mode::Fast, Mode::Ccd}) {
+    CHECK(one_domain(mode, false) == true);
+    CHECK(one_domain(mode, false, std::nullopt) == one_domain(mode, false));
+    CHECK(one_domain(mode, true, std::nullopt) == one_domain(mode, true));
+  }
+  CHECK(!one_domain(Mode::Fast, true));
+  CHECK(one_domain(Mode::Ccd, true));
+  // Set: the same in both flavors.
+  for (const bool amd : {false, true}) {
+    CHECK(one_domain(Mode::Fast, amd, true));
+    CHECK(one_domain(Mode::Ccd, amd, true));
+    CHECK(!one_domain(Mode::Fast, amd, false));
+    CHECK(!one_domain(Mode::Ccd, amd, false));
+  }
+  using placement::parse_ccd_pin;
+  CHECK(!parse_ccd_pin(std::nullopt).has_value());
+  CHECK(!parse_ccd_pin("").has_value());
+  CHECK(!parse_ccd_pin("  ").has_value());
+  CHECK(!parse_ccd_pin("maybe").has_value());
+  CHECK(parse_ccd_pin("1") == true);
+  CHECK(parse_ccd_pin(" On ") == true);
+  CHECK(parse_ccd_pin("0") == false);
+  CHECK(parse_ccd_pin("NO") == false);
+  // Two dies of 8 with equal caches; one die; a large-cache die beside a small one.
+  using Caches = std::vector<std::pair<larp::u64, larp::u64>>;
+  const Caches two = {{32 << 20, 0x00FF}, {32 << 20, 0xFF00}};
+  const Caches one = {{32 << 20, 0xFFFF}};
+  const Caches uneven = {{96 << 20, 0x00FF}, {32 << 20, 0xFF00}};
+  CHECK(placement::largest_cache_domains(two, 0xFFFF) == 2);
+  CHECK(placement::largest_cache_domains(one, 0xFFFF) == 1);
+  CHECK(placement::largest_cache_domains(uneven, 0xFFFF) == 1);
+  CHECK(placement::largest_cache_domains(two, 0x00FF) == 1);
+  CHECK(placement::largest_cache_domains({}, 0xFFFF) == 0);
+  // What the switch decides: one die's processors (a die that holds the
+  // console's), or both dies'.
+  const Caches large = {{32 << 20, 0x0000FFFF}, {32 << 20, 0xFFFF0000}};
+  CHECK(placement::largest_cache_mask(large, 0xFFFFFFFF, one_domain(Mode::Fast, true, true)) == 0x0000FFFF);
+  CHECK(placement::largest_cache_mask(large, 0xFFFFFFFF, one_domain(Mode::Fast, false, false)) == 0xFFFFFFFF);
+  CHECK(placement::largest_cache_mask(large, 0xFFFFFFFF, one_domain(Mode::Fast, true)) == 0xFFFFFFFF);
+  CHECK(placement::largest_cache_mask(large, 0xFFFFFFFF, one_domain(Mode::Fast, false)) == 0x0000FFFF);
+}
+
+// larp/hle/perf_switch.h: the words a switch takes, and that a switch says
+// its default until it is set or forced.
+TEST(hle1_perf_switch_values) {
+  using hle::perfsw::switch_value;
+  bool unknown = true;
+  CHECK(!switch_value(std::nullopt, &unknown).has_value() && !unknown);
+  CHECK(!switch_value("", &unknown).has_value() && !unknown);
+  CHECK(!switch_value(" \t ", &unknown).has_value() && !unknown);
+  for (const char* on : {"1", "on", "ON", "true", "Yes", " 1 ", "1 "}) CHECK(switch_value(on, &unknown) == true && !unknown);
+  for (const char* off : {"0", "off", "False", "NO", " 0"}) CHECK(switch_value(off, &unknown) == false && !unknown);
+  CHECK(!switch_value("2", &unknown).has_value() && unknown);
+  CHECK(!switch_value("enable", &unknown).has_value() && unknown);
+  hle::perfsw::Switch off_by_default{"LARP_TEST_SWITCH_NOT_SET_ANYWHERE", "a test's", false};
+  hle::perfsw::Switch on_by_default{"LARP_TEST_SWITCH_NOT_SET_ANYWHERE", "a test's", true};
+  CHECK(!off_by_default.on());
+  CHECK(on_by_default.on());
+  off_by_default.force(true);
+  CHECK(off_by_default.on());
+  off_by_default.force(std::nullopt);
+  CHECK(!off_by_default.on());
+  // The defaults the release ships with (a change here is a decision to
+  // write down in design/HYBRID.md with its measurement).
+  CHECK(!hle::perfsw::audio_decode_thread.by_default());
+  CHECK(!hle::perfsw::dstorage_worker_handles.by_default());
+  CHECK(!hle::perfsw::sound_threads.by_default());
+  CHECK(!hle::perfsw::dstorage_store_zlib.by_default());
+  CHECK(!hle::perfsw::residency_by_card.by_default());
 }

@@ -1,6 +1,6 @@
 // `larp`'s command line (port of apps/larp main.rs's clap definitions, for
-// the commands the C++ build has: `run` and `config`). Same spelling of
-// commands, flags and values as the Rust.
+// the commands the C++ build has: `run`, `config`, `zip-logs` and
+// `nv-profile`). Same spelling of commands, flags and values as the Rust.
 #pragma once
 
 #include <expected>
@@ -41,9 +41,24 @@ struct RunArgs {
 enum class Command : u8 {
   Run,
   Config,
+  ZipLogs,
+  NvProfile,
   Help,       // `--help`, `-h`, `help`
   Version,    // `--version`, `-V`
   NotPorted,  // a command of the Rust the C++ build does not have yet
+};
+
+// `larp nv-profile`: without an option, the shader heap's size as the driver
+// has it for each executable.
+struct NvProfileArgs {
+  // `--mb <MB>`: set the shader heap to 1024 or 2048 MiB.
+  std::optional<u32> mb;
+  // `--remove`: remove our profile. Not with `--mb` or `--exe`.
+  bool remove = false;
+  // `--exe <EXE>`, any number of times: executable names besides larp's own.
+  std::vector<std::string> exes;
+
+  friend bool operator==(const NvProfileArgs&, const NvProfileArgs&) = default;
 };
 
 // The largest budget `--stream-budget` and `--card-budget` take, in MB.
@@ -59,6 +74,7 @@ struct Cli {
   // has the English texts only; the tag is taken and said by `config`.
   std::optional<std::string> lang;
   RunArgs run;
+  NvProfileArgs nv_profile;
   // For NotPorted: the command as written.
   std::string name;
 };

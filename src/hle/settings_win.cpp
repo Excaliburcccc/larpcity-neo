@@ -111,6 +111,8 @@ struct Opt {
   // The environment's value, when a variable fixes the option: its text and
   // the number.
   std::optional<std::pair<std::string, double>> env;
+  // `wanted` is a start default's (set_start_defaults), not the file's.
+  bool by_start_default = false;
 
   // The number this run writes, if any.
   [[nodiscard]] std::optional<double> written() const {
@@ -161,6 +163,9 @@ std::optional<State> g_state;
 // reads while none does.
 std::atomic<bool> g_queued{false};
 Layer g_layer{};
+// The start defaults `load` takes (set_start_defaults) and what became of them.
+std::vector<StartDefault> g_start_defaults;
+std::vector<StartDefaultResult> g_start_results;
 
 // The title's settings manager update's condition was hooked: a change made
 // while the title runs takes effect at once, and `asking` runs every frame
@@ -353,9 +358,11 @@ void ours(const Target& target, std::optional<double> value) {
     case Tag::TextureDetail:
       if (g_layer.cardmem_ask_texture_drop) g_layer.cardmem_ask_texture_drop(as_u32(value.value_or(0.0)));
       break;
+    case Tag::Exposure:
+      if (g_layer.exposure_ask) g_layer.exposure_ask(value.value_or(0.0));
+      break;
     // Options of the released build whose part of the layer this build does
     // not have (`missing_part` says so at the load).
-    case Tag::Exposure:
     case Tag::HudPlacement:
     case Tag::HudScale:
     case Tag::NvapiCvv:
@@ -374,7 +381,8 @@ void ours(const Target& target, std::optional<double> value) {
 // effect.
 bool missing_part(const Target& target, double value) noexcept {
   switch (target.tag) {
-    case Tag::Exposure: return value != 0.0;
+    // The released layer's; the pinned one has no such part.
+    case Tag::Exposure: return value != 0.0 && g_layer.exposure_ask == nullptr;
     case Tag::HudPlacement: return value != 0.0;
     case Tag::HudScale: return value != 1.0;
     case Tag::NvapiCvv: return value != 0.0;
@@ -578,6 +586,28 @@ void load(const Path& path) {
            file::values(*o->def));
     }
   }
+  // The start defaults, where the file leaves an option at `default` (none unless a graphics mode gave
+  // them: the released behaviour).
+  std::vector<StartDefaultResult> results;
+  for (const StartDefault& d : g_start_defaults) {
+    StartDefaultResult r{d, StartDefaultFate::NotAnOption, {}};
+    const auto o = std::find_if(s.opts.begin(), s.opts.end(), [&](const Opt& x) { return x.def->key == d.key; });
+    const std::optional<Pick> pick = o != s.opts.end() ? parse(*o->def, d.value) : std::nullopt;
+    if (pick && *pick) {
+      if (o->wanted) {
+        r.fate = StartDefaultFate::FileSet;
+        r.stands = o->text(o->wanted);
+      } else if (o->env) {
+        r.fate = StartDefaultFate::EnvFixed;
+        r.stands = std::format("{} ({})", o->env->first, o->def->env.value_or(""));
+      } else {
+        r.fate = StartDefaultFate::Taken;
+        o->wanted = *pick;
+        o->by_start_default = true;
+      }
+    }
+    results.push_back(std::move(r));
+  }
   for (Opt& o : s.opts) {
     o.running = o.wanted;
     ours(o.def->target, o.written());
@@ -586,7 +616,9 @@ void load(const Path& path) {
   std::vector<std::string> fixed;
   std::vector<std::string> missing;
   for (const Opt& o : s.opts) {
-    if (o.wanted) set.push_back(std::format("{}={}", o.def->key, o.text(o.wanted)));
+    if (o.wanted)
+      set.push_back(std::format("{}={}{}", o.def->key, o.text(o.wanted),
+                                o.by_start_default ? " (the graphics mode's, not in the file)" : ""));
     if (o.env) fixed.push_back(std::format("{}={} ({})", o.def->key, o.env->first, o.def->env.value_or("")));
     if (const auto v = o.written(); v && missing_part(o.def->target, *v))
       missing.push_back(std::format("{}={}", o.def->key, o.number(*v)));
@@ -611,6 +643,29 @@ void load(const Path& path) {
   }
   std::lock_guard lock(g_mu);
   g_state = std::move(s);
+  g_start_results = std::move(results);
+}
+
+void set_start_defaults(std::vector<StartDefault> defaults) {
+  std::lock_guard lock(g_mu);
+  g_start_defaults = std::move(defaults);
+}
+
+std::vector<StartDefaultResult> start_default_results() {
+  std::lock_guard lock(g_mu);
+  return g_start_results;
+}
+
+std::optional<std::string> running_text(std::string_view key) {
+  std::lock_guard lock(g_mu);
+  if (!g_state) return std::nullopt;
+  for (const Opt& o : g_state->opts) {
+    if (o.def->key != key) continue;
+    if (o.env) return o.number(o.env->second);
+    if (o.running) return std::string(o.def->choices[*o.running].text);
+    return std::nullopt;
+  }
+  return std::nullopt;
 }
 
 std::optional<std::string> layer_value_in(std::string_view text, std::string_view key) {
@@ -853,6 +908,8 @@ void reset_for_test() {
   {
     std::lock_guard lock(g_mu);
     g_state.reset();
+    g_start_defaults.clear();
+    g_start_results.clear();
   }
   g_queued.store(false);
   g_live.store(false);

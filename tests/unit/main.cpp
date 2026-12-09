@@ -1,13 +1,75 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
+#include <vector>
+#include <process.h>
+#include <windows.h>
 #include "check.h"
 
 namespace check {
 std::vector<Case>& cases() { static std::vector<Case> c; return c; }
 int failures = 0;
 bool stop = false;
+
+namespace {
+namespace fs = std::filesystem;
+bool g_temp_made = false, g_work_made = false;
+// What runs that are over left in `under`: a run cannot remove a file a test of
+// its own still holds open, so the next run there does it.
+void drop_dead_runs(const fs::path& under) {
+  static constexpr std::wstring_view kPrefix = L"larp-unit-";
+  std::vector<fs::path> dead;
+  std::error_code ec;
+  for (fs::directory_iterator it(under, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::wstring name = it->path().filename().native();
+    if (!name.starts_with(kPrefix) || name.size() == kPrefix.size() || name.size() > kPrefix.size() + 9) continue;
+    unsigned long pid = 0;
+    bool number = true;
+    for (const wchar_t c : std::wstring_view(name).substr(kPrefix.size())) {
+      number = number && c >= L'0' && c <= L'9';
+      pid = pid * 10 + static_cast<unsigned long>(c - L'0');
+    }
+    if (!number) continue;
+    // Over: no process has the number. (One that cannot be asked counts as running.)
+    bool over = false;
+    if (const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+      DWORD code = 0;
+      over = GetExitCodeProcess(process, &code) != 0 && code != STILL_ACTIVE;
+      CloseHandle(process);
+    } else {
+      over = GetLastError() == ERROR_INVALID_PARAMETER;
+    }
+    if (over) dead.push_back(it->path());
+  }
+  for (const fs::path& dir : dead) fs::remove_all(dir, ec);
+}
+fs::path own_dir(const fs::path& under) {
+  drop_dead_runs(under);
+  const fs::path dir = under / ("larp-unit-" + std::to_string(_getpid()));
+  std::error_code ec;
+  fs::remove_all(dir, ec);  // a process id comes round again
+  fs::create_directories(dir, ec);
+  return dir;
+}
+void drop_own_dirs() {
+  std::error_code ec;
+  if (g_temp_made) fs::remove_all(temp_dir(), ec);
+  if (g_work_made) fs::remove_all(work_dir(), ec);
+}
+}  // namespace
+
+const fs::path& temp_dir() {
+  static const fs::path dir = (g_temp_made = true, own_dir(fs::temp_directory_path()));
+  return dir;
+}
+const fs::path& work_dir() {
+  static const fs::path dir = (g_work_made = true, own_dir(fs::current_path()));
+  return dir;
+}
 }  // namespace check
 
 // larp_unit [filter] [--exact] [--reverse] [--shuffle=<seed>] [--list]
@@ -55,5 +117,6 @@ int main(int argc, char** argv) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", c.name);
   }
   std::printf("\n%d tests, %d failed\n", run, failed_cases);
+  check::drop_own_dirs();
   return failed_cases ? 1 : 0;
 }

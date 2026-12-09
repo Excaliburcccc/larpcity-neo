@@ -190,6 +190,21 @@ void finish_for_tests(std::optional<Hresult> failed);
 // Holds one byte of staging (or gives it back); the staging limit.
 u64 hold_staging_for_tests(bool hold);
 [[nodiscard]] usize submitted_reads_for_tests(void* queue_object);
+// A file object over `path` as open_file makes one, with the drive's answer
+// to "does it seek" given (none: the host cannot tell) and, with `share`
+// false, opened so that the host refuses to open it again; null if it does
+// not open. And the same through open_file itself (the drive is asked).
+[[nodiscard]] void* open_file_for_tests(const Path& path, std::optional<bool> seeks, bool share = true);
+[[nodiscard]] void* open_file_as_the_title_for_tests(const Path& path);
+void release_file_for_tests(void* file);
+// One read of a file object, as a worker reads a request's source.
+[[nodiscard]] Hresult read_for_tests(void* file, u64 offset, std::span<u8> out);
+// The handles of their own the file's reads have given back, and whether
+// the file opens more of them.
+[[nodiscard]] usize readers_for_tests(void* file);
+[[nodiscard]] bool side_by_side_for_tests(void* file);
+// Whether the drive under `path` pays for seeks (none: the host cannot tell).
+[[nodiscard]] std::optional<bool> seek_penalty_for_tests(const Path& path);
 }  // namespace detail
 
 }  // namespace larp::hle::dstorage

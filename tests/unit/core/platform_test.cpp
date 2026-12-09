@@ -86,7 +86,7 @@ TEST(thread_wait_wake) {
 }
 
 TEST(file_atomic_write_and_map) {
-  const Path dir = std::filesystem::temp_directory_path() / "larp-unit-atomic";
+  const Path dir = check::temp_dir() / "larp-unit-atomic";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
   std::filesystem::create_directories(dir, ec);

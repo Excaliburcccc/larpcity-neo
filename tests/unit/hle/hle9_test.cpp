@@ -3,6 +3,7 @@
 // (the file and the environment into a settings block).
 #include <windows.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -830,4 +831,347 @@ TEST(settings_file_and_environment_into_a_block) {
   settings::detail::reset_for_test();
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+// ---- apu on a worker (LARP_AUDIO_DECODE_THREAD, larp/hle/perf_switch.h)
+
+#include <atomic>
+#include <cstdio>
+#include <thread>
+
+#include "larp/hle/perf_switch.h"
+
+namespace {
+
+// The switch for one test, and the environment's answer again after it.
+struct AudioWorker {
+  explicit AudioWorker(bool on) { larp::hle::perfsw::audio_decode_thread.force(on); }
+  ~AudioWorker() { larp::hle::perfsw::audio_decode_thread.force(std::nullopt); }
+};
+
+// A decoder with a state: every packet's samples depend on the packets
+// before it on the same stream (as a real codec's do), so a command run out
+// of order or twice gives other samples.
+struct Chained {
+  u32 channels;
+  u32 state = 1;
+};
+void* chained_create(u32 channels) { return new Chained{channels}; }
+void chained_destroy(void* d) { delete static_cast<Chained*>(d); }
+bool chained_reset(void* d) {
+  static_cast<Chained*>(d)->state = 1;
+  return true;
+}
+i32 chained_decode(void* d, const u8* packet, usize len, f32* pcm, usize max_frames) {
+  Chained& c = *static_cast<Chained*>(d);
+  if (len < 2 || packet[0] == 0xFF) return -1;
+  const usize frames = usize{packet[0]} * 10;
+  if (frames > max_frames) return -1;
+  for (usize i = 0; i < frames * c.channels; ++i) {
+    c.state = c.state * 1'664'525u + 1'013'904'223u + packet[1];
+    pcm[i] = static_cast<f32>(static_cast<i32>(c.state >> 8) % 20'000) / 20'000.0f;
+  }
+  return static_cast<i32>(frames);
+}
+constexpr apu::Decoder kChained{&chained_create, &chained_destroy, &chained_reset, &chained_decode};
+
+// Waits for the next result (the worker path completes later): by the clock,
+// ten seconds, since a count of polls runs out while the machine is busy and
+// the worker has not had its turn. (The connection's event is set only for a
+// command that asks for it, so it cannot be waited on for every result.)
+apu::ApuResult next_result(apu::Connection* c) {
+  apu::ApuResult r{};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (int k = 0;; ++k) {
+    if (apu::XApuDequeueResult(c, &r) == 0) return r;
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    // A few polls at once for the inline path, then the processor is given up.
+    if (k > 200) Sleep(k > 2000 ? 1 : 0);
+  }
+  CHECK(false);
+  return r;
+}
+
+struct Outcome {
+  std::vector<apu::ApuResult> results;
+  std::vector<std::vector<u8>> pcm;
+  bool on_worker = false;
+};
+
+// One session, the same whatever path runs it: two streams (stereo and
+// mono) of a connection of `process`, `rounds` packets each in bursts of up
+// to three a stream, every command's output in a place of its own.
+Outcome session(u32 process, bool worker, int rounds) {
+  const AudioWorker w(worker);
+  Outcome o;
+  apu::ConnectOutput out{};
+  const apu::ConnectInput in{process, 2, 4, 0x200000, process == apu::kDecodeOpus ? 0u : 256u, apu::kResultEvent};
+  apu::Connection* c = nullptr;
+  if (!(apu::XApuConnect(&in, &out, &c) == 0)) {
+    CHECK(false);
+    return o;
+  }
+  o.on_worker = apu::detail::on_worker(c);
+  u8* const base = static_cast<u8*>(out.memory);
+  const auto take = [&](const apu::ApuResult& r) {
+    o.results.push_back(r);
+    o.pcm.emplace_back(r.output != nullptr ? r.output : base, (r.output != nullptr ? r.output : base) + r.output_length);
+  };
+  for (u32 s = 0; s < 2; ++s) {
+    apu::Activate a{};
+    a.id = id_of(apu::kActivate, s, 100 + s, s == 0 ? apu::kSignal : 0);
+    a.channels = s == 0 ? 2 : 1;
+    a.start_pitch = 1.0f;
+    if (!(apu::XApuEnqueueCommand(c, &a.id, nullptr) == 0)) {
+    CHECK(false);
+    return o;
+  }
+    take(next_result(c));
+  }
+  u32 seed = 12345;
+  u32 sequence = 1;
+  usize out_at = 0x100000;
+  usize in_at = 0;
+  int sent = 0;
+  while (sent < rounds) {
+    seed = seed * 1'664'525u + 1'013'904'223u;
+    const int burst = 1 + static_cast<int>((seed >> 24) % 3);
+    int queued = 0;
+    for (int b = 0; b < burst && sent < rounds; ++b, ++sent) {
+      for (u32 s = 0; s < 2; ++s) {
+        seed = seed * 1'664'525u + 1'013'904'223u;
+        apu::Process p{};
+        p.id = id_of(apu::kProcess, s, sequence++, (seed >> 20) % 4 == 0 ? apu::kSignal : 0);
+        u8* const packet = base + in_at;
+        in_at = (in_at + 128) % 0x8000;  // a packet is 96 bytes at most
+        if (process == apu::kConvertPcm) {
+          // 12 frames of PCM for the stream's channels.
+          const u32 channels = s == 0 ? 2 : 1;
+          f32 pcm[24];
+          for (u32 i = 0; i < 12 * channels; ++i) pcm[i] = static_cast<f32>((seed >> (i % 13)) & 0xff) / 256.0f;
+          std::memcpy(packet, pcm, 12 * channels * 4);
+          p.input_length = 12 * channels * 4;
+        } else {
+          packet[0] = static_cast<u8>(1 + (seed >> 16) % 48);  // 10 to 480 frames
+          packet[1] = static_cast<u8>(seed >> 8);
+          if ((seed >> 4) % 29 == 0) packet[0] = 0xFF;  // now and then one that does not decode
+          p.input_length = 2;
+        }
+        p.input = packet;
+        p.first_frame = process == apu::kDecodeOpus ? (seed >> 12) % 7 : 0;
+        p.frame_count = 0xFFFFFFFFu;
+        p.target_pitch = 0.75f + static_cast<f32>((seed >> 9) % 5) * 0.25f;
+        p.pitch_ramp = 0.001f;
+        p.output = base + out_at;
+        p.output_length = 480 * 2 * 4;
+        out_at += 480 * 2 * 4;
+        if (out_at + 480 * 2 * 4 > 0x200000) out_at = 0x100000;
+        if (!(apu::XApuEnqueueCommand(c, &p.id, nullptr) == 0)) {
+    CHECK(false);
+    return o;
+  }
+        ++queued;
+      }
+    }
+    // The burst's results, in the order queued; their samples copied before
+    // the next burst may use the place again.
+    for (int k = 0; k < queued; ++k) take(next_result(c));
+  }
+  // A reset, a notification and the ends.
+  apu::CommandId reset = id_of(apu::kReset, 1, 9000, apu::kResetDecoder);
+  apu::CommandId note = id_of(apu::kNotify, 0, 9001, apu::kSignal);
+  apu::CommandId off = id_of(apu::kDeactivate, 0, 9002);
+  for (apu::CommandId* id : {&reset, &note, &off}) {
+    if (!(apu::XApuEnqueueCommand(c, id, nullptr) == 0)) {
+    CHECK(false);
+    return o;
+  }
+    take(next_result(c));
+  }
+  CHECK(apu::XApuDisconnect(c) == 0);
+  // Addresses are the connection's: compared as offsets.
+  for (apu::ApuResult& r : o.results) {
+    if (r.output != nullptr) r.output = reinterpret_cast<u8*>(static_cast<uptr>(r.output - base));
+    if (r.input != nullptr) r.input = reinterpret_cast<const u8*>(static_cast<uptr>(r.input - base));
+    r.usec = 0;
+  }
+  return o;
+}
+
+}  // namespace
+
+// The oracle: the worker path gives the results and the samples of the
+// inline path, bit for bit, for each kind of connection.
+TEST(apu_worker_gives_the_inline_path_s_samples_bit_for_bit) {
+  apu::set_decoder(kChained);
+  for (const u32 process : {apu::kDecodeOpus, apu::kDecodeConvertOpus, apu::kConvertPcm}) {
+    const Outcome inline_path = session(process, false, 400);
+    const Outcome worker_path = session(process, true, 400);
+    CHECK(!inline_path.on_worker);
+    CHECK(worker_path.on_worker);
+    REQUIRE(inline_path.results.size() == worker_path.results.size());
+    CHECK(inline_path.results.size() > 800);
+    usize different_results = 0;
+    usize different_samples = 0;
+    usize samples = 0;
+    usize failed = 0;
+    for (usize i = 0; i < inline_path.results.size(); ++i) {
+      const apu::ApuResult& a = inline_path.results[i];
+      const apu::ApuResult& b = worker_path.results[i];
+      if (std::memcmp(&a, &b, sizeof(apu::ApuResult)) != 0) {
+        if (different_results++ == 0)
+          std::printf("  first different result: kind %u, #%zu: sequence %u/%u error %x/%x frames %u/%u length %u/%u "
+                      "state %x/%x data %llx/%llx pitch %g/%g\n",
+                      process, i, a.id.sequence, b.id.sequence, static_cast<unsigned>(a.error),
+                      static_cast<unsigned>(b.error), a.frames, b.frames, a.output_length, b.output_length, a.state,
+                      b.state, static_cast<unsigned long long>(a.state_data),
+                      static_cast<unsigned long long>(b.state_data), a.pitch, b.pitch);
+      }
+      if (inline_path.pcm[i] != worker_path.pcm[i]) {
+        if (different_samples++ == 0) std::printf("  first different samples: kind %u, #%zu\n", process, i);
+      }
+      samples += inline_path.pcm[i].size();
+      if (a.error != 0) ++failed;
+    }
+    CHECK(different_results == 0);
+    CHECK(different_samples == 0);
+    // (PCM conversion gives whole outputs of 256 frames: fewer bytes.)
+    CHECK(samples > (process == apu::kConvertPcm ? 20'000u : 100'000u));
+    // The session has failing packets too, and they fail the same.
+    if (process != apu::kConvertPcm) CHECK(failed > 0);
+  }
+  apu::set_decoder({});
+}
+
+// The queue's rules on the worker path are the inline path's: the limit a
+// stream, the counts, results in the order queued, the event.
+TEST(apu_worker_keeps_the_queue_s_rules) {
+  const AudioWorker w(true);
+  apu::set_decoder(kChained);
+  apu::ConnectOutput out{};
+  apu::Connection* c = connect(4, 2, apu::kResultEvent, &out);
+  REQUIRE(c != nullptr);
+  REQUIRE(apu::detail::on_worker(c));
+  apu::ApuResult r{};
+  CHECK(apu::XApuDequeueResult(c, &r) == apu::kPendingResults);
+  apu::CommandId wild = id_of(apu::kNotify, 4, 0), odd = id_of(77, 0, 0);
+  CHECK(apu::XApuEnqueueCommand(c, &wild, nullptr) == apu::kInvalidStream);
+  CHECK(apu::XApuEnqueueCommand(c, &odd, nullptr) == apu::kInvalidCommand);
+  CHECK(apu::XApuEnqueueCommand(c, nullptr, nullptr) != 0);
+  // Two a stream; the third is refused until one is dequeued.
+  u32 total = 0;
+  apu::CommandId a = id_of(apu::kNotify, 1, 10, apu::kSignal), b = id_of(apu::kNotify, 1, 11), over = id_of(apu::kNotify, 1, 12);
+  CHECK(apu::XApuEnqueueCommand(c, &a, &total) == 0 && total == 1);
+  CHECK(apu::XApuEnqueueCommand(c, &b, &total) == 0 && total == 2);
+  CHECK(apu::XApuEnqueueCommand(c, &over, nullptr) == apu::kQueueFull);
+  // The event is set once the signalling command's result is there.
+  CHECK(WaitForSingleObject(static_cast<HANDLE>(out.result_event), 5000) == WAIT_OBJECT_0);
+  r = next_result(c);
+  CHECK(r.id.sequence == 10 && r.id.context == 0x1122334455667788ull);
+  CHECK(apu::XApuEnqueueCommand(c, &over, nullptr) == 0);
+  r = next_result(c);
+  CHECK(r.id.sequence == 11);
+  r = next_result(c);
+  CHECK(r.id.sequence == 12);
+  CHECK(apu::XApuDequeueResult(c, &r) == apu::kPendingResults);
+  CHECK(apu::XApuGetResultCount(c, &total) == 0 && total == 3);  // none waiting, three dequeued
+  // Disconnecting with commands still queued ends cleanly (they are run or
+  // dropped, the worker joined) and frees the streams' decoders.
+  apu::Activate act{};
+  act.id = id_of(apu::kActivate, 0, 1);
+  act.channels = 2;
+  act.start_pitch = 1.0f;
+  CHECK(apu::XApuEnqueueCommand(c, &act.id, nullptr) == 0);
+  u8* const base = static_cast<u8*>(out.memory);
+  base[0] = 48;
+  base[1] = 1;
+  apu::Process p{};
+  p.id = id_of(apu::kProcess, 0, 2);
+  p.frame_count = 0xFFFFFFFFu;
+  p.input = base;
+  p.input_length = 2;
+  p.output = base + 4096;
+  p.output_length = 480 * 8;
+  CHECK(apu::XApuEnqueueCommand(c, &p.id, nullptr) == 0);
+  CHECK(apu::XApuDisconnect(c) == 0);
+  apu::set_decoder({});
+}
+
+// Two threads of the title's on one connection (one queues, one dequeues),
+// as its mixer and its voice owner do.
+TEST(apu_worker_with_a_queueing_and_a_dequeueing_thread) {
+  const AudioWorker w(true);
+  apu::set_decoder(kChained);
+  apu::ConnectOutput out{};
+  apu::Connection* c = connect(1, 8, 0, &out);
+  REQUIRE(c != nullptr);
+  constexpr u32 kCommands = 5000;
+  std::atomic<u32> in_order{0};
+  std::thread reader([&] {
+    u32 expected = 1;
+    apu::ApuResult r{};
+    while (expected <= kCommands) {
+      if (apu::XApuDequeueResult(c, &r) != 0) {
+        Sleep(0);
+        continue;
+      }
+      if (r.id.sequence == expected) in_order.fetch_add(1);
+      ++expected;
+    }
+  });
+  u32 refused = 0;
+  for (u32 n = 1; n <= kCommands;) {
+    apu::CommandId note = id_of(apu::kNotify, 0, n);
+    const apu::Hresult hr = apu::XApuEnqueueCommand(c, &note, nullptr);
+    if (hr == 0) {
+      ++n;
+    } else {
+      CHECK(hr == apu::kQueueFull);
+      ++refused;
+      Sleep(0);
+    }
+  }
+  reader.join();
+  CHECK(in_order.load() == kCommands);
+  const apu::detail::Figures figures = apu::detail::take_figures();
+  CHECK(figures.worker_commands >= kCommands);
+  CHECK(figures.calls >= kCommands);
+  CHECK(apu::XApuDisconnect(c) == 0);
+  apu::set_decoder({});
+}
+
+// LARP_SOUND_THREADS (larp/hle/sound_class.h): off, a thread is left as it
+// is; on, it joins the class once and keeps the priority it had.
+#include "larp/hle/sound_class.h"
+
+TEST(sound_threads_join_the_class_only_when_asked) {
+  namespace sound = larp::hle::sound_class;
+  bool off_joined = true;
+  bool on_joined = false;
+  bool again = false;
+  int before = 0;
+  int after = 0;
+  {
+    larp::hle::perfsw::sound_threads.force(false);
+    std::thread t([&] { off_joined = sound::join("a test's thread"); });
+    t.join();
+  }
+  {
+    larp::hle::perfsw::sound_threads.force(true);
+    std::thread t([&] {
+      ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+      before = ::GetThreadPriority(::GetCurrentThread());
+      on_joined = sound::join("a test's thread");
+      again = sound::join("a test's thread");
+      after = ::GetThreadPriority(::GetCurrentThread());
+    });
+    t.join();
+  }
+  larp::hle::perfsw::sound_threads.force(std::nullopt);
+  CHECK(!off_joined);
+  // The class is the host's service (MMCSS): where it runs, the thread is in.
+  CHECK(on_joined == again);
+  if (on_joined) CHECK(before == THREAD_PRIORITY_ABOVE_NORMAL);
+  CHECK(after != THREAD_PRIORITY_ERROR_RETURN);
+  CHECK(!larp::hle::perfsw::sound_threads.by_default());
 }

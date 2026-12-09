@@ -559,7 +559,7 @@ TEST(release_controls_places) {
 // ---- the log's line
 
 TEST(release_log_line_layout) {
-  const Path dir = std::filesystem::current_path() / "larp-unit";
+  const Path dir = check::work_dir();
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   const Path p = dir / "layout.log";

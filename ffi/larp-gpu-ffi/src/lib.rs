@@ -12,12 +12,14 @@
 //! Rust function that calls what the slot holds.
 #![allow(clippy::missing_safety_doc)]
 
+mod heap;
 mod log;
 mod overlay;
 mod opus;
 mod upscale;
 mod heap_events;
 mod title_mips;
+mod mods;
 #[cfg(feature = "amd-src")]
 mod amd;
 
@@ -644,6 +646,17 @@ pub extern "C" fn larp_rs_sharpen_ask(strength: f64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rs_cardmem_ask_texture_drop(levels: u32) {
     larp_gpu::cardmem::ask_texture_drop(levels);
+}
+
+/// `planes::ask_exposure`: the finished picture's brightness offset in EV.
+/// The release's layer has it; with the pinned source this does nothing (and
+/// the program leaves it out of the settings' table).
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rs_exposure_ask(ev: f64) {
+    #[cfg(feature = "release-src")]
+    larp_gpu::planes::ask_exposure(ev);
+    #[cfg(not(feature = "release-src"))]
+    let _ = ev;
 }
 
 /// `reflex::set`: 0 off, 1 on, 2 boost.

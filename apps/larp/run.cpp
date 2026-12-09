@@ -24,7 +24,9 @@
 #endif
 #include "larp_build_name.h"  // generated: LARP_BUILD_NAME (CMakeLists.txt)
 
+#include "crashinfo.h"
 #include "gpu.h"
+#include "graphics_mode.h"
 #include "heap_events.h"
 #include "hooks.h"
 #include "imports.h"
@@ -32,6 +34,7 @@
 #include "prompts.h"
 #include "start.h"
 #include "subrender.h"
+#include "syscheck.h"
 #include "larp/core/arena.h"
 #include "larp/core/config.h"
 #include "larp/core/log.h"
@@ -244,6 +247,12 @@ int run(const RunArgs& args) {
     return 1;
   };
 
+  // What nobody handles is reported from here on, into the launchers' `logs`
+  // folder where there is one (crashinfo.h); the rest of the crash reports
+  // starts where the release's does, below.
+  crash::report_unhandled_at_start();
+  start::report_console_notices();
+  crash::set_crash_dir(crashinfo::crash_dir(Path()));
   // The GPU layer this build has, before anything asks it (app/gpu.h).
   say("gpu            {}", install_gpu());
   set_window_title(edition::window_title());
@@ -409,6 +418,10 @@ int run(const RunArgs& args) {
   hle::placement::start();
   // The settings file before the hooks that read it.
   hle::settings::load(hle::runtime::title().settings_file());
+  // What the graphics mode set of it (graphics_mode.h), and what is recommended for this PC (syscheck.h):
+  // said and written beside options.ini, never applied.
+  gfxmode::report();
+  syscheck::run(exe, console == ConsoleArg::SeriesS);
   title_hooks::set_settings_calls({.output_size = &hle::settings::output_size,
                                    .live = &hle::settings::live,
                                    .lod_scale_at = &hle::settings::lod_scale_at,
@@ -440,6 +453,7 @@ int run(const RunArgs& args) {
   }
   crash::report_crashes();
   crash::log_crashes_to(temp->parent_path() / "crashes.log");
+  crashinfo::describe_run(*image, hash, *images, temp->parent_path());
   hle::kernel::report_host_aborts();
   hle::runtime::use_console_timers();
   // Every thread's stack when the title stops for good (the stall observer).

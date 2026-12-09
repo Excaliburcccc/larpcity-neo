@@ -169,6 +169,10 @@ uint32_t larp_rs_dlssfg_ask(uint32_t count);
 void larp_rs_dlssfg_ask_generator(bool has, uint32_t which);
 void larp_rs_sharpen_ask(double strength);
 void larp_rs_cardmem_ask_texture_drop(uint32_t levels);
+/* planes::ask_exposure: the finished picture's brightness offset in EV (-2 to
+ * +2). The released layer's: with the pinned source it does nothing, and the
+ * program does not put it into the settings' table (apps/larp/imports.cpp). */
+void larp_rs_exposure_ask(double ev);
 /* reflex::set: 0 off, 1 on, 2 boost. */
 void larp_rs_reflex_set(uint8_t mode);
 /* A setting's status line: which 0 Reflex, 1 the upscaler, 2 frame

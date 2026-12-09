@@ -19,6 +19,16 @@
 extern "C" {
 #endif
 
+/* ---- the heap (heap.rs) ---- */
+/* The library's heap (ffi/larp-gpu-ffi/src/heap.rs): mimalloc, as the released program's, unless
+   LARP_SYSTEM_HEAP=1 or a build without it. larp_rs_heap: 1 mimalloc, 2 the system's.
+   larp_rs_alloc / larp_rs_free: std::alloc::alloc / dealloc of that heap, as the released program's
+   XMemAllocDefault. `size` > 0, `align` a power of two, not zeroed; null on failure. A block is freed with
+   the size and alignment it was asked with (null allowed). Any thread; usable before larp_rs_log_init. */
+uint8_t larp_rs_heap(void);
+void* larp_rs_alloc(size_t size, size_t align);
+void larp_rs_free(void* block, size_t size, size_t align);
+
 /* ---- Opus (opus.rs) ---- */
 
 /* A decoder at 48 kHz for 1 or 2 channels; null if it cannot be made. */

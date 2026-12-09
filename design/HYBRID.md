@@ -138,7 +138,7 @@ and the `d3d12_xs.dll` entry points (`d3d12x::exports`, `device::create`,
 | Window messages of the layer's own window | `on_window_input(fn -> Option<isize>)`, first call wins; the procedure returns the handler's result | `on_presenter_message(Option<fn -> bool>) -> Option<fn>`, replaceable; the procedure returns 0 for a handled message. Before it, the procedure now swallows `SC_KEYMENU` and Alt+Enter | `larp_rs_on_window_input` registers a `bool` handler that drops the C++ handler's result. Its only result is 1, for `WM_SETCURSOR`, which stops a parent window's handling; the layer's window has no parent |
 | `fsr::prepare`, `ffx::prepare` | no argument | `(ffx::Library)`: `Amd` or `Ditto` (a second FidelityFX runtime, upscaler number 3) | `larp_rs_upscaler_prepare`: 1 and 2 pass `Amd`; 3 is new and passes `Ditto`. `apps/larp/imports.cpp` readies all three, each by itself, as run.rs's `dlss` |
 | `mips::Loaded` | 4 fields | + `row_prefix_len` (the start of the placed bytes kept for the title's row reader, read back with `mips::placed_row_prefix`) | `larp_rs_mip_loaded_t` has the field and `larp_rs_mips_placed_row_prefix` reads the kept bytes back (the released source only; with the pinned one nothing is kept and the rows are rebuilt). `apps/larp/mips.cpp` follows mips.rs: the row reader takes the placed prefix while the layer has it |
-| `nvprofile` (the driver's shader heap setting) | a module of larp-gpu, applied at the host device's start; `nvprofile::command` | moved to the program (`apps/larp/src/nvprofile.rs`: `own_name`, `query_heap_mb`, `install`, `remove`, `status`; `advisor.rs`); the layer no longer touches the driver's profile | `larp_rs_nvprofile_command` returns 3 (nothing to do here). Not ported to C++: the hybrid neither reads nor sets the shader heap size |
+| `nvprofile` (the driver's shader heap setting) | a module of larp-gpu, applied at the host device's start; `nvprofile::command` | moved to the program (`apps/larp/src/nvprofile.rs`: `own_name`, `query_heap_mb`, `install`, `remove`, `status`; `advisor.rs`); the layer no longer touches the driver's profile | `larp_rs_nvprofile_command` returns 3 (nothing to do here). The command is the C++ program's own (`apps/larp/nvprofile.cpp`), and `larp run` reads the heap size at its start, read only (`nvprofile::read_at_start`) |
 | Output size | the swap chain has the size of the largest presented plane | `set_present_size(w, h)` from the settings' output size, else the largest plane, capped by `set_default_present_cap` | new export `larp_rs_set_present_size`; the adapter (`src/ffi/rust_gpu_win.cpp`, `create_device`) gives it `hle::settings::output_size()`. Without it the picture is 3840x2160 (the UI plane) scaled down where the Rust build shows 2560x1440 |
 | Agility SDK runtime | not in the C++ program (neither source: it is `apps/larp/src/agility.rs`) | the same, plus `agility::choose` | new `apps/larp/agility.cpp`: the program exports `D3D12SDKVersion` (620) and `D3D12SDKPath` (`.\D3D12\`), `d3d12.dll` is delay-loaded and `choose_agility` runs first in `main` (`LARP_AGILITY=0`, a missing folder or another version handled as in the Rust). Without it the layer ran on Windows' own runtime: no `ID3D12Device15`, and the host refused 5,334 of 5,938 cached pipeline blobs |
 
@@ -154,16 +154,21 @@ pinned source):
 - `larp_rs_set_native_output`: `run.cpp`, where run.rs sets `larp_core::NATIVE_OUTPUT`, after the native
   ultrawide output (3440x1440, 5120x1440) is hooked into the title. The same call sets the C++ layer's own
   (`gpu::dxgi::set_native_output`). In the crate it is the feature `native-output` with an optional dependency
-  on larp-core, which `cmake/RustGpu.cmake` turns on for `LARP_RUST_SRC=release` and whose path it rewrites
-  with larp-gpu's.
+  on larp-core, which `cmake/RustGpu.cmake` turns on for `LARP_RUST_SRC=release` and `amd` (v1.2.4-amd has
+  `NATIVE_OUTPUT` and its run.rs sets it) and whose path it rewrites with larp-gpu's.
 - `larp_rs_hdr_display_info`: `hle/modules/display` reports HDR mode when the layer says the display shows it.
 - `larp_rs_mips_placed_row_prefix`: see the table above.
+- `larp_rs_exposure_ask` (`planes::ask_exposure`): `hle::settings` gives the layer the `exposure` option (the
+  file's or `LARP_EXPOSURE`, 0 without one), where settings.rs does. `apps/larp/imports.cpp` puts it into the
+  settings' table only when the bridge is built from the released or the AMD source
+  (`LARP_RUST_SRC_RELEASE`): with the pinned source the layer has no such part, the slot stays empty and the
+  load names `exposure` among the options without effect (larpcity-neo#8).
 
 What the release's front end tells the layer that has no export yet (none is
 needed to reach the world):
 
 - `on_alt_enter` (the settings keep the window mode), `set_borderless`,
-  `hud_layout::*`, `planes::ask_exposure`, `nvapi::ask`,
+  `hud_layout::*`, `nvapi::ask`,
   `overlay::perf::{key, size, set_size}`, `overlay::panels::set`,
   `overlay::show_painted`, `mfg`, `slfg` (the settings menu's rows and the
   frame generators of the release).
@@ -321,6 +326,148 @@ C++ ports of `larp-gpu` and `larp-shader` files that the AMD line changes (`pipe
 `pipeline/created.rs`, `frame.rs`, `shader_cache.rs`, `emit/*`): those ports follow the release and are
 not on the title's path, the AMD line's Rust is.
 
+## Neo's changes on top of the released Rust
+
+The released source is linked as it is, with one exception that is kept in the open: the patch queue
+`patches/rust` (its `README.md` has the layout and the rules). `cmake/RustPatches.cmake` copies the checkout
+into the build folder (`<build root>/ffi-src-release`, `ffi-src-amd`; `git archive HEAD`, so only committed
+files), applies the flavor's series there (`series.release`, `series.amd`) with `git apply --check` before
+each `git apply`, and the bridge is built against the copy. The checkout (`third_party/larp` in the public
+repository, `rel-src` and `amd-src` beside the build here) is never written to. The copy is keyed by the
+checkout's commit and a hash of the series and its patches, so it is made again, and cargo run again, only
+when one of them changed; a patch that does not apply stops the configure step and nothing is built.
+`-DLARP_RUST_PATCHES=OFF` builds the release as it is.
+
+Rules (the queue's README has them in full):
+
+- Every patch has a header: `Purpose`, `Roadmap`, `Switch` (name and default), `Quality`, `Cache`, `Measured`.
+  The build refuses a patch without one.
+- What is Neo's own is behind a `LARP_NEO_*` switch, said once in the log (as the layer's `LARP_OPT_*`), and
+  is **off until its in-game gate has measured it**. The gates are prepared and pending the free PC.
+- A patch that touches a file the shader cache key hashes (`crates/larp-shader/src`, larp-gpu's
+  `shader_cache.rs`) must say `Cache: FULL`: it costs every user one re-translation of all shaders, and the
+  released build's cache is no longer shared. FULL patches are batched into one release.
+- **When the C++ port takes over a module, its patch moves into the C++ module and leaves the series.** A
+  carried upstream fix leaves when the pin moves to a commit that has it. The queue is meant to shrink.
+
+### Neo's own patches (`patches/rust/common`, both flavors)
+
+| Patch | Switch, default | What and why | Quality | Cache | Measured |
+|---|---|---|---|---|---|
+| `0001-pipelines-ahead` | `LARP_NEO_PIPELINES_AHEAD`, **off**; `LARP_NEO_PIPELINES_AHEAD_MB` (64 MiB for each GiB of memory past 16, at most 4096), `LARP_NEO_PIPELINES_AHEAD_THREADS` (2); `LARP_NEO_PIPELINE_MISS_WORKER`, **off** | Roadmap item 1. The release releases a graphics pipeline nothing asked for and makes it again at its first draw on the title's thread, with no limit (5 of 32 driven runs stood 1.8 to 8.7 s in one such call). With the switch, two threads of the layer's own make the likely ones after the menu's hold, below normal priority, and keep them: warmed-and-released pipelines whose blob is on disk, those sharing a pixel program with a resident pipeline first. They stand back for the title (hold, a title thread waiting, a worker queue). The commit guard of the drawn pipelines holds and, with the switch, lifts again when headroom is back. The second switch gives a miss in play to an idle worker. | None: the same `Pending::make` from the same blob, earlier | None | No-input start, 150 s at the menu, warm cache, 32 GB PC (budget 960 MB): the threads started when the hold ended (42 s after launch); of 57,941 warmed-and-released pipelines 7,680 were made and kept in 6.4 s (blobs from disk); the process's committed private memory rose by 1,653 MB in those seconds, its resident private memory at the menu was 3,987 MB against 3,816 MB with the switch off; 60.0 fps both; no error. 1,653 MB is 1.7 times the count's estimate (128 KiB each), so the measured growth now ends the making too: a unit test runs the loop at the measured cost of a pipeline and shows it ends at the budget, past it by less than one check interval of each thread (not run in the game again). The switch stays **off**. At the menu only 5 pixel programs are resident, so 428 of the 7,680 were chosen by a shared program and the rest by key: whether the ones made are the ones drawn is `of_them_made_ahead` of the log line, and only the gate says. 11 unit tests. In play: **pending**, gate A |
+| `0002-card-memory-reserve-trim` | `LARP_NEO_CARD_RESERVE` (1 or MB), **off**; `LARP_NEO_CARD_TRIM`, **off** | Roadmap item 2, the part that changes no picture: the layer's target is reserved with the system (`SetVideoMemoryReservation`; the release reserves nothing), and while the use is over the target no streamed texture is kept for later. Reading the source showed the roadmap's "no reaction to a budget change" to be half right: `mips` `Store::trim` already goes by the frame's figures at every submission; what it does not do is give its kept textures up whole, and nothing reserves. The live stream budget is **not** carried: it changes texture detail and needs item 6 first. | None | None | 4 unit tests (the reservation's size, when it is set again, the kept limit). Never run with the switch on: **pending**, gate B. Uncertain value: the gate decides |
+| `0003-card-budget-advisor` | `LARP_NEO_BUDGET_ADVISOR`, **on** (a log line only) | Quick win Q4: an info line in the player's words when the system's budget is 256 MB under its first figure (again at each 128 MB), and a warning once when the use passes the budget. | None | None | Unit test of the steps; no run here had the budget fall outside the world |
+
+The C++ start's side is `apps/larp/neo_switches.h`:
+
+- **`neo-switches.txt` beside `larp.exe`**: `LARP_NAME=value` lines, read first thing in `main`, each set
+  unless the environment has it. The package's launcher and the run scripts clear `LARP_*`, so this file is
+  how a measurement leg gets its switches, the layer's own included (`LARP_CARD_TIMES=1`,
+  `LARP_LOG=info,larp_gpu::host=debug`, `LARP_ONE_QUEUE=1` for the roadmap's item 3). A release has no such
+  file. Every line taken is said in the log, and so is every `LARP_NEO_*` switch with its value.
+- `LARP_NEO_KEEP_WORLD_LOAD=1` (quick win Q5, **off**): sets the release's `LARP_KEEP_WORLD_LOAD=1`. What that
+  does (read in `pipeline/make.rs`): graphics pipelines the title creates between the end of the menu's hold
+  and the end of its render-phase build are marked, at most 256, and kept once made, under the same 4 GiB
+  commit guard as the drawn ones; it needs the render-phase detour, which `apps/larp/hooks.cpp` places and
+  reports. It is safe: the same pipelines, bounded (about 30 MB), and the title already waits at that point
+  for every queued pipeline, so the cost is a load longer by the making of up to 256. Off until its gate.
+- `LARP_NEO_KEEP_ALL_RAM_GB=N` (quick win Q6, **off**; `1` is 64): on a PC with that much memory **and** 64 GiB
+  of Windows commit headroom, sets `LARP_KEEP_GRAPHICS_PIPELINES=1` (no first-use creation at all). The
+  headroom test is there because the release's own resident run took about 65 GiB of commit; a 64 GB PC
+  without a large page file is told why it is not done. `keep_graphics_pipelines = on` of the settings file
+  was wired before (`start::keep_graphics_pipelines`); this adds the automatic form.
+- `LARP_NEO_CARD_BUDGET_MB=N`: the budget of `--card-budget` for a measurement leg (quick win Q3).
+
+Measurement, pending the free PC: `<dev machine>\larp-v125\neo-bench\PLAN-perf1.md` (gates A to D, about 1 h 40 min of
+driven legs: item 1 on/off, item 2 on/off, the two legs of Q1, the Q3 budget). `neo-gate-metrics.py` there
+prints the roadmap's Q7 figures after its old columns: waits for a pipeline in play and the longest, the
+median frame-to-frame step, the lowest budget and highest use of the card's memory.
+
+### Upstream fixes the pin lacks (`patches/rust/upstream`)
+
+Fixes merged in upstream larp after `06c7b857` (design/LESSONS-FROM-LARP.md, part (d)), each its own patch
+taken whole from its merged commit, with no switch of Neo's: a correctness fix is on, as upstream has it.
+
+| Patch | Upstream | What it fixes | Cache |
+|---|---|---|---|
+| `0101-ssr-reciprocal-3251` | #3251, `9b3d8db9` | reflections resolved in 4x4 squares | **FULL** |
+| `0102-stale-sampler-blobs-2206` | #2206, `70807aab` | stale static-sampler pipeline blobs (NVIDIA) passed over once | pipelines with static samplers made once more; no shader |
+| `0103-tiled-shadow-lane-pairs-2586` | #2586, `d0522978` | stair-stepped tiled shadow edges on 32-lane hosts | **FULL** |
+| `0104-descriptor-sweep-3986` | #3986, `e33e3692` | descriptor stage tables swept incrementally, outside the submit lock | none |
+| `0105-black-flicker-2811` | #2811, `038c34ec` | black and flickering objects on NVIDIA | **FULL** |
+| `0106` to `0109-scoped-keys` | #3099 `0b9ef62b`, #3683 `93f04897`, #3875 `03fc8171`, #3755 `2f52011b` | scoped shader cache keys: after them an edit of the translator re-translates only the shaders that use the edited part | **FULL** once |
+
+**For the release notes.** 0101, 0103, 0105 and 0106 to 0108 change files the shader cache key hashes. They
+are one batch on purpose: the first start of the first Neo build that has them translates every shader again
+(the cost of a first start), 0102 makes the pipelines with static samplers once more, and from then Neo's
+cache is no longer the one the regular v1.2.6-rc.2 uses (the two builds each keep their own entries in the
+same folder). No later patch of this kind should be added alone: batch it with the next pin move.
+
+**The AMD flavor** (`series.amd`) carries of these only `0101` (#3251, a fault of the lowering on every
+card). Left out there: `0102` and `0103` (NVIDIA-only faults: static-sampler blobs, 32-lane hosts; both do
+apply), `0104` (does not apply to `15c6efcd`), `0105` (NVIDIA-only and does not apply), `0106` to `0109`
+(they apply as text, but the scoping lists sources by name and was never checked against the files only the
+AMD line has: a source left out of a key would be a stale cache entry, so not carried without that check).
+
+Checked without the game: the whole series applies in order to `06c7b857` and the AMD series to
+`15c6efcd`; both flavors build; the translator's own tests pass on the patched release source (83, the tiled
+shadow test and the completeness test of the hashed sources among them); a no-input start on an empty
+cache reaches the menu with no error. The pictures (black objects, shadow edges, reflections) need a driven
+run: **pending**, gate F.
+
+**The C++ port.** `refdiff` compares the C++ translator with `ref/src`, which has none of these: a ported
+translator module is brought to the patched behaviour when it takes over (tools/shader-rules.py lists what
+changed), and the patch is dropped then.
+
+### Open upstream changes, opt-in (`patches/rust/upstream-open`)
+
+Changes that are open (not merged) upstream, with gains measured there and no cache change
+(LESSONS-FROM-LARP.md D.4). Each is its own patch, **off by default** behind a switch, to be gated here
+before any becomes a default. Release flavor only. Where upstream has no switch, the patch adds a
+`LARP_NEO_*` one at the change's point of decision (marked `LarpCity Neo` in the code).
+
+| Patch | Upstream | Switch (default off) | Off is exactly the release? | Upstream's figure |
+|---|---|---|---|---|
+| `0201-rt-counts-on-card` | #2335 | `LARP_NEO_RT_COUNTS_ON_CARD=1` | yes | graphics-queue time 40.20 to 35.59 ms (16 GB card) |
+| `0202-pager-park` (open-extra) | #3746 | `LARP_NEO_PAGER_PARK=1` | no wait is made; the frees' wake bookkeeping runs | refusals a minute 41.9 M to 71; frame p95 66.65 to 56.85 ms (8 GB) |
+| `0203-workers-in-play-cap` (open-extra) | #3740 | `LARP_NEO_WORKERS_IN_PLAY_CAP=1` | the same worker counts; the workers' loop is upstream's rewritten one | longest frame 6,960 to 253 ms (8 GB laptop) |
+| `0204-stream-small-reserve` | #4097 | `LARP_NEO_STREAM_SMALL_RESERVE=1` (and an explicit `--stream-budget`) | yes (a ceiling of 0) | longest frame 3,940 to 611 ms |
+| `0205-split-late-submissions` (open-extra) | #3326 | `LARP_NEO_SPLIT_LATE_SUBMISSIONS=1` | sent whole; through upstream's reshaped submit call | p99 96.1 to 87.7 ms; longest 601 to 291 ms |
+| `0206-heap-coalesce` | #936 | `LARP_HEAP_COALESCE=1` (upstream: on; inverted here) | yes | "preparing" 10.85 to 6.55 ms; 1% low 13.71 to 15.13 fps |
+| `0207-record-priority` | #3751 | `LARP_OPT_RECORD_PRIORITY=1` or `ab` (upstream's, opt-in) | yes | 3.6 ms a frame less on 8 cores, 6.1 on 6; untested on 12 or more |
+| `0208-async-pipelines` | #2673 | `LARP_ASYNC_PIPELINES=1` (upstream's, opt-in) | yes | removes in-play waits of 274 to 2,652 ms; **drops draws until their pipeline is made: changes the picture, never a default** |
+
+**The default series has only those that are exactly the release while their switch is off**: 0201, 0204,
+0206, 0207, 0208. The other three (0202, 0203, 0205) run upstream's reshaped, unmerged code on the default
+path even with the switch off (the pager's wake bookkeeping at every free, the rewritten worker loop, the
+reshaped submit call), and the rule here is that the default path of a Neo build is the release's, or a fix
+merged upstream, until a change is measured. They are in `patches/rust/series.release-open-extra`, applied
+after `series.release` only with `-DLARP_NEO_OPEN_EXTRA=ON`: a separate build for gate G, never a release.
+Both builds compile and pass their tests. Not carried: #3863 (as asked).
+
+### The allocator
+
+The released `larp.exe` sets mimalloc as the Rust global allocator of the whole process (its
+`apps/larp/src/main.rs`), so that the translator and the recording threads do not queue on the heap's
+locks. The bridge library had none: in Neo up to Test 2 every Rust allocation of the GPU layer went to the
+Windows process heap. This is a difference between Neo and the regular build inside "the same GPU layer",
+and the first suspect for a report of uneven frame pacing at the same frame rate.
+
+`ffi/larp-gpu-ffi/src/heap.rs` sets it (the crate's default feature `mimalloc`; the crate and its version
+are those of the released `Cargo.lock`, so the offline build has them; `-DLARP_RUST_MIMALLOC=OFF` builds
+without). `LARP_SYSTEM_HEAP=1` keeps the process heap for one run, for a comparison: it is read once, at the
+first Rust allocation, by a call that allocates nothing, so no block is ever freed by the other heap. The
+start says which heap is in use (`larp::neo: the Rust layer's heap: ...`).
+
+mimalloc is built without its `malloc` override: the C++ runtime's `malloc` and `new` stay the CRT's.
+What the C++ side wants from the same heap it asks for by name: `larp_rs_alloc(size, align)` and
+`larp_rs_free(block, size, align)` (`larp/ffi/gpu_rust_runtime.h`) are `std::alloc::alloc` and `dealloc`,
+which is what the released program's `XMemAllocDefault` calls; the title's default heap is wired to them on
+the C++ side (`hle::xmem`). Measured so far: builds offline; four no-input starts on an empty cache (two with mimalloc, two with
+`LARP_SYSTEM_HEAP=1`) reach the menu at 60 fps with no error and say the heap they use. Those starts
+translate too little to time the translator, so there is no translation-time figure; the effect on pacing
+is **pending** (gate H of the plan, which goes first).
+
 ## What the release's program does that this one does not
 
 The C++ start (`apps/larp/run.cpp`, `main.cpp`) follows run.rs and main.rs at 06c7b857 line for line; each
@@ -329,8 +476,10 @@ place where it stops short is a comment there. Together:
 | The release | Here |
 |---|---|
 | The movie skipper (`larp-hle` `modules/bink.rs`, `LARP_SKIP_BINK`, `LARP_SKIP_INTRO`) | not ported: the title's movie imports are bound as they are |
-| The driver's shader heap (`apps/larp` `nvprofile.rs`, `advisor.rs`; `larp nv-profile`) | not ported: neither read nor set; the command says so |
-| `larp zip-logs`, mods and the mod alias (`mods.rs`, `host_name.rs`), the trainer's menu | not ported |
+| The driver's shader heap (`apps/larp` `nvprofile.rs`, `advisor.rs`; `larp nv-profile`) | `larp nv-profile` is ported (apps/larp/nvprofile.cpp); `larp run` reads the heap at its start (read only), logs it and gives the advisor's two lines; not ported: the advisor's memory-speed check, the menu's heap row |
+| `larp zip-logs` | ported (apps/larp/ziplogs.cpp): streamed, entries dated 1980-01-01 |
+| The trainer's menu | not ported |
+| Mods and the mod alias (`mods.rs`, `host_name.rs`) | ported whole (`apps/larp/mods.h`, `host_name.h`): the `.dll` / `.asi` files of the mods folders, a `winmm.dll` proxy beside the program (delay-loaded, `cmake/Mods.cmake`), an external MFG Unlocker with Streamline picked for it (the layer's `mfg` and `slfg` through `larp/ffi/gpu_rust_mods.h`), `LARP_HOST_NAME`, at main.rs's places in `main.cpp`. Neo's own: the third folder is `%LOCALAPPDATA%\larp-neo\mods` (the release's `larp` is never read), and the plugin hosts whose `.asi` files are left to them are read at configure time from the `ASI_HOSTS` line of the Rust source the flavor builds (none in the AMD line). The switches (`LARP_NO_MODS`, `LARP_HOST_NAME`, `LARP_MFG_UNLOCKER_DLL`) are lines of `neo-switches.txt` under the launchers. Not run with a mod in game yet |
 | The settings menu over the game (`settings/menu.rs`, F10) | not ported. Its file is read: `start::menu_choices` sets each start variable the environment leaves from the menu's choice (`controls` to `LARP_CONTROLS`, `prompts` to `LARP_PROMPTS`, the pad, panel and display rows) and the budgets the command line leaves, before the title starts |
 | Languages (`larp_core::i18n`, `--lang`) | `--lang` is taken; the texts are English |
 | The virtual HUD (`hud_virtual.rs`) and the staged legacy size of a native ultrawide output | not ported: the native output is hooked and told to the layer, the legacy UI plane stays 3840x2160 |
@@ -352,9 +501,72 @@ Two things kept as the release has them, although they look like mistakes:
   (`gameinput/mouse.rs` `controls_mode`). The C++ reads the pair in the mouse engine and, through
   `mouse::controls_mode()`, in the prompt style's choice.
 
+One thing goes beyond the release on purpose:
+
+- **`.` and `..` in a path of a virtual drive never leave the drive's folder.** The release resolves them
+  itself only where it writes the long (`\\?\`) form (a path that came with that prefix, or one of 248
+  characters and more); a short path is handed to the host as it is, and the host's own clean-up takes
+  `G:\..\x` above the mounted folder. Here `files::detail::rewrite_with_root` resolves the two for every path
+  (`..` stops at the folder) and gives a short path back in the root's own form (larpcity-neo#6). Only `.` and
+  `..` themselves are resolved: a name the host merely trims (`.. `, `...`) cannot climb and goes to the host
+  as before. A path without either component, every ordinary one, is rewritten as in the release, after
+  one scan for a dot that makes nothing.
+
 What ends a run lets the pads go, as the release: `run`'s return (`PadReleaseGuard`), the lifecycle's end,
 `exit`, `abort`, `terminate` and `TerminateProcess` of the process (`hle/modules/kernel`), and a host GPU
 failure (`d3d12x` `host_gpu_failed`, before the crash line is written).
+
+## Performance switches of the C++ runtime
+
+The runtime's own optimisations (the console services in `src/hle` and the start in `apps/larp`) follow the
+method of `design/LESSONS-FROM-LARP.md` B.3: one switch an optimisation (`include/larp/hle/perf_switch.h`),
+read once and said in the log where the modules are registered (`perf: <what> (<VARIABLE>) on=<bool>
+(default|set)`), the old path kept beside the new one and compared with it by the unit tests, and the
+measurement written here. A switch takes `1`, `on`, `true`, `yes` or `0`, `off`, `false`, `no`; unset, empty or
+another word is its default. Numbers: `larp_hle_bench` (`tools/larp_hle_bench.cpp`, built only when asked
+for), on the development PC (Ryzen 5 5600X, 6 cores, NVMe), RelWithDebInfo; the in-game legs are in
+`<dev machine>\larp-v125\neo-bench\PLAN-hle-perf.md` and are not run yet.
+
+| Switch | Default | What it does | Oracle (unit tests) | Measured | For the default to change |
+|---|---|---|---|---|---|
+| `LARP_AUDIO_DECODE_THREAD` | off | `xapu.dll`'s commands and `chad.dll`'s convolutions run on one worker a connection (a single-producer ring, no allocation in the call; upstream #2791, #3858) | the worker path's results and samples against the inline path's, bit for bit, over generated packet streams of the three kinds of connection and over 300 convolution blocks (`apu_worker_*`, `dsp_worker_*`) | on the caller's thread, a second of play: convolution 8.30 to 0.11 ms (6 streams), 22.46 to 0.15 ms (15 streams), 78.55 to 0.25 ms (15 streams, 2.7 s response); longest call 167 to 419 us inline, 6 to 10 us on the worker path. Packets (a stand-in decoder of 74 us a packet; the tool does not link the Rust Opus): 59.0 to 0.08 ms (16 streams), 239.4 to 0.26 ms (64 streams). The work itself moves to the worker (9 to 72 ms a second of convolution); a block waits 76 to 701 us in the queue on average, 2.4 ms at worst (a quantum is 5.33 ms). Same samples on both paths in every case | gate H1 and a listening test |
+| `LARP_DSTORAGE_WORKER_HANDLES` | off | a storage read takes a handle of its own (`ReOpenFile`, kept for the next read) on a drive that says it does not seek; one handle otherwise, and if the file cannot be opened again (upstream #3951) | concurrent reads against the file's bytes on both paths, a drive that seeks, an unknown drive, a file not shared (`dstorage_reads_take_a_handle_of_their_own_*`) | 64 KiB reads of a 256 MiB file in the system's cache, MiB a second, one handle against a handle a read (three runs): 1 reader 4,761 to 4,898 against 4,712 to 4,750 (0.97x to 0.99x: a small loss, which is why the default is off); 2 readers 3,220 to 4,248 against 5,389 to 7,450 (1.7x to 1.8x); 4: 3,168 to 4,192 against 7,568 to 9,698 (2.3x to 2.4x); 6: 2.2x to 2.4x; 8: 2.2x to 2.3x; 12: 2.2x to 2.4x. The same bytes | gate H2 |
+| `LARP_DSTORAGE_STORE_ZLIB` | off | zlib-only results are kept in the decoded-result store (upstream #3629). The store's key already has the decoding bits, so its identity and format do not change; the index has a limit of 917,504 entries beside the size cap, said in the log when reached | the same request with the switch off, on (kept), on (from the store) and off again: the same bytes, and the store untouched while off (`dstorage_zlib_only_results_*`, `dstorage_store_stops_adding_at_its_entry_limit`); refdiff's zlib-dstorage mode passes | a zlib-only request, inflated against read from the store (literal-only streams, the best of 5 passes of 48 requests): 16 KiB 9 to 3 us, 128 KiB 53 to 9 us, 1 MiB 408 to 103 us, 4 MiB 2453 to 678 us (3.1x to 5.9x); the same bytes | gate H3: it trades disk space and reads for CPU time, and upstream saw no gain on 16 cores |
+| `LARP_RESIDENCY_BY_CARD` | off | the start sets `LARP_RESIDENCY_PRIORITY=0` before the layer reads it when the card has under 7 GiB and the user has not set the variable (blank counts as not set); the line `residency priority by card size:` says the card, its memory, its budget now and the decision, whatever the switch says (upstream #3764: 18.35 to 21.64 fps on 6 GiB cards; closed there as superseded by #4211, which keys on the budget of 8 GiB AMD cards) | the rule alone, with the switch off as the old behaviour (`start_residency_priority_*`) | not measurable here (the card has 8 GiB) | gate H4 on a 6 GiB card |
+| `LARP_CCD_PIN` | unset: the flavor's rule (no default changed) | `1` binds the title to one die of a processor of several in every binding mode of `LARP_CORES`, `0` never does, in both flavors; the placement line says the choice, where it came from, the dies found and the effect | `hle1_placement_ccd_pin_switch` | none on this PC (one die) | gate H5 on two processors of two dies |
+| `LARP_SOUND_THREADS` | off | the XMA decoder, the title's mixer thread (where it first advances an XMA read) and the thread that queues APU commands join Windows' "Pro Audio" class (`include/larp/hle/sound_class.h`; upstream #2022, without its pacing-thread detection) | off: a thread is left as it is; on: it joins once and keeps its priority (`sound_threads_join_the_class_only_when_asked`) | nothing to measure outside the game | gate H6 |
+
+Not behind a switch, because it is a port mismatch and the fix is the release's behaviour: **the millisecond
+timers** (`hle::runtime::use_console_timers`). The release calls winmm's `timeBeginPeriod(1)`; this port asked
+ntdll (`NtSetTimerResolution`) so as not to link winmm. A process has one request in the kernel and winmm
+counts its callers on top of it, so the first `timeBeginPeriod`/`timeEndPeriod` pair of any other component
+ended the request, and every `Sleep` and timed wait went back to 15.6 ms ticks for the rest of the run.
+Measured on Windows 11 build 26300 in one process: `Sleep(1)` 1.94 ms after the ntdll request, 14.35 ms after
+a pair by winmm, 1.93 ms with winmm's own request held through the same pairs. That is larpcity-neo#14 (the
+same frame rate as the release, the change between present intervals 34.8 ms against 9.1 at the 95th
+percentile: a generated frame shown a tick late). Now winmm's request, loaded from the system's folder, with
+the line `timers: the console's millisecond timers asked for` in the log; test
+`hle1_console_timers_are_winmm_s_and_outlive_another_caller`.
+
+Also not behind a switch of its own, for the same reason: **the heap behind `XMemAllocDefault`**. The release
+takes these blocks from its global allocator (`std::alloc::alloc`, which is mimalloc for the whole process:
+per-thread heaps, so the title's threads and the layer's do not queue on the process heap's lock); this
+runtime took them from the C runtime's heap. `hle::xmem::set_default_heap` takes the bridge's allocator
+(`larp_rs_alloc`, `larp_rs_free`: the bridge's global allocator, mimalloc unless `LARP_SYSTEM_HEAP=1`), installed
+by `apps/larp/imports.cpp` where the bridge is linked. A block's header says which heap it came from, so none
+is freed by the other. `LARP_XMEM_SYSTEM_HEAP=1` keeps the C runtime's heap for these blocks alone, for a
+comparison (gate H7). Test `xmem_default_blocks_come_from_the_installed_heap_and_go_back_to_their_own`.
+
+Checked for larpcity-neo#14 and found the same as the release (by reading both sources, not by a run): thread
+placement (on a processor of one die nothing is bound in either), the title's `Sleep` and the opt-in wait spin
+(`LARP_WAIT_SPIN_US`), the async queues (condition-variable waits, no polling), the storage workers (count,
+below-normal priority, wakes), the XMA decoder's priority, the first-chance exception handler, the exports
+(no time or thread function is taken from the host in one and not the other), and the bridge's hooks. The
+frame clock's wait in `src/gpu/frame.cpp` (a `sleep_for`) is not reached in a build with the Rust layer: the
+device's table is the layer's own (`larp_rs_device_create`), whose wait is Rust's `thread::sleep`. Left as
+differences: the input poll threads sleep with `sleep_for` (bound to the timer tick, 8 ms asked) where Rust's
+sleep uses a high-resolution timer; the bridge boxes a guard a title-memory read and a mip destination
+(`ffi/larp-gpu-ffi/src/lib.rs`); the C++ is built without link-time optimisation across the C boundary.
 
 ## Moving a module from Rust to C++
 

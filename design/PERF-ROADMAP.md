@@ -3,10 +3,18 @@
 Date: 2026-12-09. Analysis and research only; nothing here is implemented. Individual hot functions are being
 tuned by the benchmark work; this document is about the larger, structural items.
 
-Sources read: the released Rust layer at 06c7b857 (`F:\larpcitycpp-build\rel-src`, paths below are relative to
+**Continued in `design/PERF-RESEARCH.md`** (the same day, later): ten testers' logs across card classes, one
+ranked list over this roadmap's items, the carried switches and new candidates, and the measurements that
+decide it. Three things there change how this document reads: finding 1 below holds for this card only (the
+"busy" share counts a host queue standing at a wait, and an RTX 5060 shows 95% busy with no thread waiting
+for the card in 93% of its windows); item 6 moves to the front (the pager spins in every 8 GB log, and its patch exists);
+and quick win Q1 also has to read the copy queue's line (every submission goes behind a fence of the copy
+queue).
+
+Sources read: the released Rust layer at 06c7b857 (`<build root>\rel-src`, paths below are relative to
 `crates\larp-gpu\src` unless they start with `C:` for this repo), 32 driven-run logs
-(`F:\larp-e2e\v125final\shots-*\play.log`, `F:\larpcitycpp-run\pkg\shots-rel*\play.log`),
-`F:\larpcitycpp-run\VISUAL-TEST-2.md`, `F:\larp-v125\rc126rc2\notes.md`, `F:\larp-v125\second\stall-measure.md`,
+(`<dev machine>\larp-e2e\v125final\shots-*\play.log`, `<run notes>\pkg\shots-rel*\play.log`),
+`<run notes>\VISUAL-TEST-2.md`, `<dev machine>\larp-v125\rc126rc2\notes.md`, `<dev machine>\larp-v125\second\stall-measure.md`,
 `cpu-regress.md`, and `design/ARCHITECTURE.md`. No new run was made (see "Measured and estimated").
 
 ## 1. Where the time goes (from the existing logs)
@@ -234,7 +242,7 @@ Baseline for the ranges: 1440p DLSS quality on this card, about 21 fps, 1% low a
   Lock-free refusal by counters, and a 2 ms `WaitOnAddress` park of the streaming thread until something
   is freed (`design/ARCHITECTURE.md` 4.4, points 3-4).
 - **Evidence.** 5-28 million refusals a minute, 60k-480k a second, in every run once the pool is full
-  (`F:\larp-v125\second\stall-measure.md`; `rel1`: 7.81M a minute). One of the title's threads spins on a
+  (`<dev machine>\larp-v125\second\stall-measure.md`; `rel1`: 7.81M a minute). One of the title's threads spins on a
   lock its frees and evictions also need.
 - **Expected gain.** One core's worth of CPU back; 1% low +0-10% (the spin competes with recording on a
   12-thread CPU); the world-entry gap possibly shorter. Estimate.
@@ -260,7 +268,7 @@ Baseline for the ranges: 1440p DLSS quality on this card, about 21 fps, 1% low a
 - **Quality.** None. **Effort.** 4-6 days. **Risk.** Low (cache format change: keep the old folder
   readable).
 - **Where.** C++ `pipeline` module (ported); effective when its slot is flipped.
-- **Measure.** No-input startup benchmark (`F:\larp-v125\neo-bench\startup-bench.sh`).
+- **Measure.** No-input startup benchmark (`<dev machine>\larp-v125\neo-bench\startup-bench.sh`).
 
 ### 8. RAM on 16 GB PCs
 
@@ -335,6 +343,9 @@ the settings menu (`C:src/hle/settings_texts.inc:251-252`, `333-339`); `texture_
 last step); spreading structure builds over frames (item 3b).
 
 ## 6. Measured and estimated
+
+What other PCs show, and which of the estimates below their logs support or weaken, is in
+`design/PERF-RESEARCH.md` section 1; `tools/neo_perf_report.py` prints the same figures for any `play.log`.
 
 - **Measured** (from existing logs, by scripts over 32 runs): every figure in section 1, the stall table
   behind findings 4-5, the start-up times in item 7, the memory figures. Not measured again: no run was

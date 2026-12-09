@@ -22,6 +22,7 @@
 #include "larp/core/log.h"
 #include "larp/formats/bcpack.h"
 #include "larp/hle/modules/dstorage.h"
+#include "larp/hle/perf_switch.h"
 
 namespace larp::hle::dstorage::store {
 namespace {
@@ -105,6 +106,8 @@ using IndexMap = std::unordered_map<Key, Loc, KeyHash>;
 struct Store {
   Path data;
   u64 cap = 0;
+  // detail::kMaxEntries, smaller in tests.
+  usize max_entries = detail::kMaxEntries;
   // By the exact 48-byte request key: where the entry's data record is.
   std::shared_mutex index_mu;
   IndexMap index;
@@ -213,7 +216,7 @@ std::optional<Files> load(Store& store, const Path& dir) {
   if (!data_len || !index_len) return std::nullopt;
   const usize whole = static_cast<usize>((*index_len - kHeader) / kIndexRecord);
   IndexMap map;
-  map.reserve(whole);
+  map.reserve(std::min(whole, store.max_entries));
   u64 data_end = kHeader, bad = 0;
   std::vector<u8> chunk(std::min(kIndexChunkRecords, std::max<usize>(whole, 1)) * kIndexRecord);
   usize remaining = whole;
@@ -235,7 +238,10 @@ std::optional<Files> load(Store& store, const Path& dir) {
       Key key;
       std::memcpy(key.data(), rec, kKey);
       // A later record of a key (one stored again after a bad read) wins.
-      map[key] = loc;
+      // Past the entry limit (a store written without one) the rest stay on
+      // disk, not in memory: `data_end` still covers them, so nothing
+      // overwrites them.
+      if (map.size() < store.max_entries || map.contains(key)) map[key] = loc;
       data_end = std::max(data_end, end);
     }
     remaining -= take;
@@ -268,6 +274,7 @@ WriteOutcome append_entry(Store& store, Files& files, const Key& key, std::strin
   {
     std::shared_lock lock(store.index_mu);
     if (store.index.contains(key)) return WriteOutcome::Duplicate;
+    if (store.index.size() >= store.max_entries) return WriteOutcome::OverCap;
   }
   if (path.size() > 0xffff'ffffu || bytes.size() > 0xffff'ffffu) return WriteOutcome::Oversized;
   const Loc loc{files.data_end, static_cast<u32>(path.size()), static_cast<u32>(bytes.size()), crc32(0, bytes)};
@@ -342,8 +349,9 @@ void write(Store& store, Files files) {
         break;
       case WriteOutcome::OverCap:
         if (!g_full.exchange(true, std::memory_order_relaxed))
-          LARP_LOG(Debug, "dstorage", "dstorage store: full (LARP_DSTORAGE_CACHE_GB); nothing more is stored",
-                   log_arg("cap_gb", store.cap >> 30));
+          LARP_LOG(Debug, "dstorage",
+                   "dstorage store: full (LARP_DSTORAGE_CACHE_GB or the index's entry limit); nothing more is stored",
+                   log_arg("cap_gb", store.cap >> 30), log_arg("max_entries", store.max_entries));
         g_over_cap.fetch_add(1, std::memory_order_relaxed);
         break;
       case WriteOutcome::Oversized:
@@ -484,10 +492,11 @@ struct Private::Impl {
   std::vector<u8> write_buf;
 };
 
-Private::Private(const Path& dir, u64 cap) : impl_(new Impl) {
+Private::Private(const Path& dir, u64 cap, usize max_entries) : impl_(new Impl) {
   impl_->dir = dir;
   impl_->store.data = dir / L"data-cpp.bin";
   impl_->store.cap = cap;
+  impl_->store.max_entries = max_entries;
 }
 Private::~Private() {
   forget_reader_for_tests();
@@ -544,6 +553,13 @@ std::optional<u64> Private::payload_offset(const FileId& file, const Request& re
 void forget_reader_for_tests() { t_reader.open.reset(); }
 void drop_reader_scratch_for_tests() { std::vector<u8>().swap(t_reader.scratch); }
 usize reader_scratch_capacity_for_tests() { return t_reader.scratch.capacity(); }
+
+Interest wanted_in(bool open, u64 options, bool known_file, bool zlib_too) noexcept {
+  const u64 decoding = zlib_too ? (kBcpack | kZlib) : kBcpack;
+  if ((options & decoding) == 0 || !open) return Interest::None;
+  if ((options & kMemorySource) != 0) return Interest::MemorySource;
+  return known_file ? Interest::Wanted : Interest::UnknownFile;
+}
 
 u64 fnv(std::span<const u8> bytes) noexcept {
   u64 h = 0xcbf2'9ce4'8422'2325;
@@ -658,18 +674,15 @@ std::optional<FileId> FileId::of(std::string_view path, void* handle) {
 Kept::~Kept() { g_pending.fetch_sub(bytes_.size(), std::memory_order_relaxed); }
 
 std::optional<Wanted> Wanted::of(const Request& request, const FileId* file) {
-  if ((request.options & kBcpack) == 0) return std::nullopt;
   const u8 s = g_state.load(std::memory_order_acquire);
-  if (s != kLoading && s != kReady) return std::nullopt;
-  if ((request.options & kMemorySource) != 0) {
-    g_memory.fetch_add(1, std::memory_order_relaxed);
-    return std::nullopt;
+  const bool open = s == kLoading || s == kReady;
+  switch (detail::wanted_in(open, request.options, file != nullptr, perfsw::dstorage_store_zlib.on())) {
+    case detail::Interest::Wanted: return Wanted(detail::key_of(*file, request), file);
+    case detail::Interest::MemorySource: g_memory.fetch_add(1, std::memory_order_relaxed); break;
+    case detail::Interest::UnknownFile: g_unknown_file.fetch_add(1, std::memory_order_relaxed); break;
+    case detail::Interest::None: break;
   }
-  if (file == nullptr) {
-    g_unknown_file.fetch_add(1, std::memory_order_relaxed);
-    return std::nullopt;
-  }
-  return Wanted(detail::key_of(*file, request), file);
+  return std::nullopt;
 }
 
 std::optional<Stored> Wanted::get() const {

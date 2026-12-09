@@ -17,7 +17,8 @@
 // option's old key is read as its current one, and the file is decoded as
 // `controls.ini` is (UTF-16 by its byte order mark, a leading mark skipped).
 // Options of that build whose part of the layer this build does not have
-// (language, HUD placement and scale, exposure, NVAPI CVV, first person,
+// (language, HUD placement and scale, NVAPI CVV, first person, exposure
+// where the layer is not the released one,
 // DittoSR, MVFG, 5x and 6x) are read and kept and have no effect; `load`
 // names the ones that are set.
 //
@@ -31,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "larp/core/base.h"
 #include "larp/core/platform.h"
@@ -57,6 +59,9 @@ struct Layer {
   void (*sharpen_ask)(double strength) = nullptr;
   void (*dlssfg_ask_generator)(bool has, u32 which) = nullptr;
   void (*cardmem_ask_texture_drop)(u32 levels) = nullptr;
+  // planes::ask_exposure: the finished picture's brightness offset in EV,
+  // -2 to +2 (the released layer's; empty with the pinned one).
+  void (*exposure_ask)(double ev) = nullptr;
 };
 // Before `load`.
 void set_layer(const Layer& layer) noexcept;
@@ -65,6 +70,35 @@ void set_layer(const Layer& layer) noexcept;
 // there is none, gives the layer its own options, and says on stdout and in
 // the log what it changes. Call before the title runs.
 void load(const Path& path);
+
+// Values `load` takes for options the settings file leaves at `default` (the graphics mode's,
+// apps/larp/graphics_mode.h): nothing is written to the file, a value of the file or of the option's
+// environment variable wins, and the menu shows the value as the one in use. Give them before `load`;
+// none (the default) is the released behaviour.
+struct StartDefault {
+  std::string key;
+  std::string value;
+};
+enum class StartDefaultFate : u8 {
+  Taken,        // the file leaves the option at `default`: this run uses the value
+  FileSet,      // the file names a value: it stands
+  EnvFixed,     // the option's environment variable fixes it: it stands
+  NotAnOption,  // no option has the key, or the option does not take the value
+};
+struct StartDefaultResult {
+  StartDefault def;
+  StartDefaultFate fate = StartDefaultFate::NotAnOption;
+  // What stands instead (the file's or the variable's text); empty when taken.
+  std::string stands;
+};
+void set_start_defaults(std::vector<StartDefault> defaults);
+// What became of each, in their order; empty before `load`.
+[[nodiscard]] std::vector<StartDefaultResult> start_default_results();
+
+// What this run gives the title for the option `key`, as the file would spell it: the environment's
+// value, else the file's, else a start default's; none where the title keeps its own (or `key` is no
+// option). Known from `load` on.
+[[nodiscard]] std::optional<std::string> running_text(std::string_view key);
 
 // The settings file's keys that are the layer's own and no option of the
 // menu: read before the title starts (`layer_value`).

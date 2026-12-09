@@ -22,6 +22,7 @@
 #include "larp/core/switch.h"
 #include "larp/hle/gpu_hooks.h"
 #include "larp/hle/host.h"
+#include "larp/hle/perf_switch.h"
 
 // Host functions are called through LARP_HLE_HOST or as `::Name`: inside
 // this namespace the bare names are the title's overrides.
@@ -144,6 +145,7 @@ ClassedCores classed_cores() {
 // class. nullopt where the host does not describe its cores or has several
 // processor groups.
 Mode mode();  // below: the mode, read when first asked
+std::optional<bool> ccd_pin();  // below: LARP_CCD_PIN, read when first asked
 
 std::optional<u64> better() {
   // A cache's entry: its level at 8, its size at 12, its processors' mask at
@@ -166,7 +168,26 @@ std::optional<u64> better() {
       if ((cache.second & fast) != 0) caches.push_back(cache);
     }
   }
-  const u64 under = largest_cache_mask(caches, fast, one_domain(mode()));
+  const std::optional<bool> pin = ccd_pin();
+  const bool one = one_domain(mode(), flavor::kAmd, pin);
+  const u64 under = largest_cache_mask(caches, fast, one);
+  // The choice and what it decides here, once, where the placement starts.
+  // Upstream's evidence is mixed (larp #1214, #1223, #1802): one PC measured
+  // 22.5-25.5 -> 27.3-30.9 fps with one die; another of the same CPU model
+  // had freezes over 0.5 s in 5 of 11 windows with it, and a 6-runs-an-arm
+  // A/B there found no gain and about 58% more frames of 50 ms or longer.
+  // So the default is the flavor's, unchanged, and the switch is for
+  // measuring on the PC at hand.
+  const usize dies = largest_cache_domains(caches, fast);
+  LARP_LOG(Info, "hle.placement",
+           "thread placement: one die of several (LARP_CCD_PIN; unset: the flavor's rule for LARP_CORES)",
+           log_arg("on", one), log_arg("from", std::string_view(pin ? "set" : "default")),
+           log_arg("flavor", std::string_view(flavor::kAmd ? "amd" : "nvidia")), log_arg("dies", dies),
+           log_arg("effect", std::string_view(dies > 1 ? (one ? "the title is bound to the first die that holds "
+                                                                "the console's processors, if one does"
+                                                              : "every die's cores stay the title's")
+                                                       : "none on this processor: its fastest cores share "
+                                                         "one third-level cache")));
   return (under & fast) != 0 ? (under & fast) : fast;
 }
 
@@ -244,6 +265,16 @@ Mode read_mode() {
 // The mode, read when first asked (start()).
 Mode mode() {
   static const Mode read = read_mode();
+  return read;
+}
+
+// LARP_CCD_PIN, read when first asked: 1 or 0 (the words of
+// larp/hle/perf_switch.h), none when unset, empty or another word (warned).
+std::optional<bool> ccd_pin() {
+  static const std::optional<bool> read = [] {
+    const std::optional<std::string> value = environment("LARP_CCD_PIN");
+    return parse_ccd_pin(value ? std::optional<std::string_view>(*value) : std::nullopt);
+  }();
   return read;
 }
 
@@ -467,6 +498,30 @@ Mode parse_mode(std::optional<std::string_view> value, bool amd) {
   if (word == "title") return Mode::Title;
   if (word == "free") return Mode::Free;
   return Mode::Fast;
+}
+
+std::optional<bool> parse_ccd_pin(std::optional<std::string_view> value) {
+  bool unknown = false;
+  const std::optional<bool> pin = perfsw::switch_value(value, &unknown);
+  if (unknown)
+    log_text(Level::Warn, "hle.placement",
+             std::format("LARP_CCD_PIN: \"{}\" is none of 1, on, true, yes, 0, off, false, no; ignored", *value));
+  return pin;
+}
+
+usize largest_cache_domains(std::span<const std::pair<u64, u64>> caches, u64 fast) {
+  std::optional<u64> largest;
+  for (const auto& [size, mask] : caches) {
+    if ((mask & fast) != 0 && (!largest || size > *largest)) largest = size;
+  }
+  if (!largest) return 0;
+  std::vector<u64> masks;
+  for (const auto& [size, mask] : caches) {
+    if (size == *largest && (mask & fast) != 0) masks.push_back(mask & fast);
+  }
+  std::sort(masks.begin(), masks.end());
+  masks.erase(std::unique(masks.begin(), masks.end()), masks.end());
+  return masks.size();
 }
 
 u64 largest_cache_mask(std::span<const std::pair<u64, u64>> caches, u64 fast, bool one_domain) {

@@ -9,7 +9,7 @@ namespace fs = std::filesystem;
 
 namespace {
 Path scratch() {
-  const Path d = fs::temp_directory_path() / "larp-unit-policy";
+  const Path d = check::temp_dir() / "larp-unit-policy";
   std::error_code ec;
   fs::remove_all(d, ec);
   fs::create_directories(d / "tree" / "src", ec);
@@ -112,7 +112,7 @@ TEST(config_env_path_value_is_trimmed_and_unquoted) {
 }
 
 TEST(config_cache_dir_at) {
-  const Path root = fs::temp_directory_path() / "larp-unit-config-made";
+  const Path root = check::temp_dir() / "larp-unit-config-made";
   std::error_code ec;
   fs::remove_all(root, ec);
   // Elsewhere: created and absolute.

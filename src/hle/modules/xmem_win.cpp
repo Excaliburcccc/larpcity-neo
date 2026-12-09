@@ -93,6 +93,11 @@ constexpr u64 kAlloc32Bit = u64{1} << 33;
 // Our block header: the block's size and alignment, just below the pointer
 // handed out.
 constexpr usize kHeader = 2 * sizeof(usize);
+// In a block's header, with its alignment: the block is the installed heap's.
+constexpr usize kFromInstalledHeap = 1;
+DefaultHeap g_default_heap;  // written once, before g_use_default_heap is set
+std::atomic<bool> g_default_heap_set{false};
+std::atomic<bool> g_use_default_heap{false};
 
 constexpr usize kPage = usize{64} << 10;
 // Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of 16:
@@ -1003,12 +1008,17 @@ void* XMemAllocDefault(usize size, u64 attributes) {
   if (!detail::layout(size, attributes, &block_size, &align)) return nullptr;
   // shortcut: the host heap's addresses lie above 2^40, unlike the
   // console's; nothing seen builds ray-tracing structures in this memory.
-  u8* const block = static_cast<u8*>(_aligned_malloc(block_size, align));
+  // The heap the program installed (the release's allocator), else the C
+  // runtime's. The header says which, in the alignment's lowest bit (an
+  // alignment is a power of two of 16 or more).
+  const bool installed = g_use_default_heap.load(std::memory_order_acquire);
+  u8* const block = static_cast<u8*>(installed ? g_default_heap.alloc(block_size, align)
+                                               : _aligned_malloc(block_size, align));
   if (block == nullptr) return nullptr;
   g_heap_bytes.fetch_add(block_size, std::memory_order_relaxed);
   // The block holds the alignment (at least the header) and then `size` bytes.
   u8* const user = block + align;
-  const usize header[2] = {block_size, align};
+  const usize header[2] = {block_size, align | (installed ? kFromInstalledHeap : 0)};
   std::memcpy(user - kHeader, header, sizeof header);
   return user;
 }
@@ -1028,7 +1038,50 @@ void XMemFreeDefault(void* address, u64 attributes) {
   usize header[2];
   std::memcpy(header, user - kHeader, sizeof header);
   g_heap_bytes.fetch_sub(header[0], std::memory_order_relaxed);
-  _aligned_free(user - header[1]);
+  const usize align = header[1] & ~kFromInstalledHeap;
+  if ((header[1] & kFromInstalledHeap) != 0) {
+    g_default_heap.free(user - align, header[0], align);
+  } else {
+    _aligned_free(user - align);
+  }
+}
+
+bool set_default_heap(const DefaultHeap& heap) noexcept {
+  if (heap.alloc == nullptr || heap.free == nullptr) return false;
+  bool expected = false;
+  if (!g_default_heap_set.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    LARP_LOG(Warn, "larp_hle::modules::xmem", "XMemAllocDefault: a second heap is not taken; the first stays");
+    return false;
+  }
+  g_default_heap = heap;
+  g_use_default_heap.store(true, std::memory_order_release);
+  LARP_LOG(Info, "larp_hle::modules::xmem",
+           "XMemAllocDefault: blocks come from the program's allocator, as the release's (LARP_XMEM_SYSTEM_HEAP=1: "
+           "from the C runtime's heap)");
+  return true;
+}
+
+void use_installed_default_heap(bool use) noexcept {
+  g_use_default_heap.store(use && g_default_heap_set.load(std::memory_order_acquire), std::memory_order_release);
+}
+
+bool default_heap_installed() noexcept { return g_use_default_heap.load(std::memory_order_acquire); }
+
+bool system_heap_asked(std::optional<std::string_view> value) noexcept {
+  if (!value) return false;
+  std::string_view v = *value;
+  const auto blank = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+  while (!v.empty() && blank(v.front())) v.remove_prefix(1);
+  while (!v.empty() && blank(v.back())) v.remove_suffix(1);
+  const auto is = [&](std::string_view word) {
+    if (v.size() != word.size()) return false;
+    for (usize i = 0; i < v.size(); ++i) {
+      const char c = (v[i] >= 'A' && v[i] <= 'Z') ? static_cast<char>(v[i] + ('a' - 'A')) : v[i];
+      if (c != word[i]) return false;
+    }
+    return true;
+  };
+  return is("1") || is("on") || is("true") || is("yes");
 }
 
 i32 XMemIsToolsMemAvailable() { return 0; }

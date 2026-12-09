@@ -1,11 +1,16 @@
 // `larp`: the command-line front end (port of apps/larp main.rs; the
-// commands the C++ build has so far are `run` and `config`).
+// commands the C++ build has so far are `run`, `config`, `zip-logs` and
+// `nv-profile`).
 //
 // Every command reads the user's own files and writes only to stdout or to
-// the user's cache and data directories (outside the repository).
+// the user's cache and data directories (outside the repository); `zip-logs`
+// writes its archive beside the installed program, where its logs are, and
+// `nv-profile --mb` and `--remove` change the NVIDIA driver's profiles.
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
@@ -15,10 +20,16 @@
 #endif
 #include "cli.h"
 #include "edition.h"
+#include "graphics_mode.h"
+#include "host_name.h"
 #include "larp/core/config.h"
 #include "larp/core/log.h"
+#include "mods.h"
+#include "neo_switches.h"
+#include "nvprofile.h"
 #include "run.h"
 #include "start.h"
+#include "ziplogs.h"
 
 namespace {
 
@@ -93,6 +104,10 @@ int show_config() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+  // The switch file beside the program, before anything reads a LARP_ variable (neo_switches.h).
+  app::neo::read_switch_file();
+  // The graphics mode (graphics_mode.h): `default`, which is unset too, does nothing.
+  app::gfxmode::apply_at_start();
 #ifdef LARP_RUST_GPU
   // Before anything loads Direct3D 12 (agility.h).
   app::choose_agility();
@@ -108,6 +123,9 @@ int wmain(int argc, wchar_t** argv) {
   }
   if (cli->lang && *cli->lang != "en" && *cli->lang != "auto")
     LARP_LOG(Warn, "larp", "--lang: this build has the English texts only", log_arg("lang", std::string_view(*cli->lang)));
+  // This program's file name, taken before a mod alias can stand in for it
+  // (nvprofile.rs `own_name`).
+  const std::string own = app::nvprofile::own_name();
   int code = 0;
   switch (cli->command) {
     case app::Command::Help:
@@ -125,21 +143,43 @@ int wmain(int argc, wchar_t** argv) {
     case app::Command::Config:
       code = show_config();
       break;
+    case app::Command::ZipLogs:
+      code = app::ziplogs::run();
+      break;
+    case app::Command::NvProfile:
+      code = app::nvprofile::run(cli->nv_profile);
+      break;
     case app::Command::Run: {
-      // The Rust reads the driver's shader heap here (nvprofile.rs), gives
-      // the process its mod alias (host_name.rs), and after the menu's
-      // choices checks the machine (advisor.rs) and loads mods (mods.rs);
-      // none of the four is in the C++ build.
+      // As main.rs: the mod alias first, then the driver's shader heap, and
+      // after the menu's choices the advisor's check and the mods.
       app::RunArgs run = cli->run;
+      // The mod alias, before anything that can load a mod: a proxy or mod
+      // reads the process' name once, in its `DllMain`, so LARP_HOST_NAME
+      // (host_name.h) has to be in place by then, or a patch gated on that
+      // name stays off.
+      std::optional<app::host_name::Guard> host;
+      if (run.execute) host = app::host_name::apply();
       // The first lines of a play.log: which build, and which edition.
       std::printf("larp build %s\n%s\n", app::edition::build().c_str(), std::string(app::edition::kNote).c_str());
       std::fflush(stdout);
+      // As main.rs: the driver's shader heap for this program, read (never
+      // set) and said in the log; device-removed reports need it. (Of the
+      // advisor only this check is here, not its look at the memory's speed.)
+      const app::nvprofile::HeapRead heap = app::nvprofile::read_at_start(own);
       // The start options chosen in the settings menu, where the environment
       // and the command line leave them.
       const auto [stream, card] = app::start::menu_choices(
           Path(std::u8string(run.exe.begin(), run.exe.end())), run.stream_budget, run.card_budget);
       run.stream_budget = stream;
       run.card_budget = card;
+      // advisor.rs, its first check (`LARP_NO_ADVISOR=1` silences it).
+      if (run.execute) app::nvprofile::advise_at_start(heap);
+      // A measurement leg's card budget (neo_switches.h), when nothing above names one.
+      if (!run.card_budget) run.card_budget = app::neo::card_budget_switch(app::kMaxBudgetMb);
+      // MFG Unlocker, a `winmm.dll` proxy and the mods folders (mods.h), with the start options the menu
+      // chose in place; the alias ends with them.
+      if (host) app::mods::load_all(std::move(*host), app::mods::rust_layer(), app::mods::release_hosts());
+      host.reset();
       code = app::run(run);
       break;
     }

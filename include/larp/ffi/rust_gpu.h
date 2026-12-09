@@ -31,6 +31,12 @@ const char* install();
 // frame figures after it. Before the title makes its device.
 void set_window_title(std::wstring_view title);
 
+// Whether a line the layer's log sends (its level, 0 an error; its target;
+// its text) is a panic's message, as log.rs's panic hook words it.
+[[nodiscard]] constexpr bool is_panic_line(u8 level, std::string_view target, std::string_view text) noexcept {
+  return level == 0 && target == "larp_gpu_ffi" && text.starts_with("panic in the Rust GPU layer: ");
+}
+
 // Tells the Rust layer the console model again (`gpu::console::set` after
 // `install`). Also done at each device creation.
 void sync_console() noexcept;

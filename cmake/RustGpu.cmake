@@ -34,6 +34,13 @@
 # release's interface under the crate's feature `release-src`. `amd` is made the same
 # way from its own checkout; where the AMD line's interface is not the release's the
 # wrappers are under the feature `amd-src` (ffi/larp-gpu-ffi/src/amd.rs has what only it has).
+#
+# Neo's own changes to the released layer are patches (patches/rust, cmake/RustPatches.cmake): when the
+# flavor has any, `release` and `amd` are built from a copy of the checkout with them applied,
+# <build root>/ffi-src-release or ffi-src-amd, made again only when the checkout's commit or a patch
+# changed. The checkout itself is never edited. -DLARP_RUST_PATCHES=OFF builds it as released.
+
+include(${CMAKE_CURRENT_LIST_DIR}/RustPatches.cmake)
 
 option(LARP_RUST_GPU "larp.exe runs titles on the Rust larp-gpu (ffi/larp-gpu-ffi) behind the runtime's tables" ON)
 set(LARP_RUST_TOOLCHAIN "1.98.1" CACHE STRING "rustup toolchain for ffi/larp-gpu-ffi")
@@ -78,6 +85,25 @@ if(TARGET larp_unit)
   target_sources(larp_unit PRIVATE tests/unit/apps/flavor_amd_test.cpp apps/larp/flavor_amd.cpp)
 endif()
 
+# Neo's performance switches (apps/larp/neo_switches.h): the switch file beside the program and what the
+# start sets of the released layer's variables. In the program whatever its GPU layer, and in the unit tests.
+if(TARGET larp)
+  target_sources(larp PRIVATE apps/larp/neo_switches.cpp)
+endif()
+if(TARGET larp_unit)
+  target_sources(larp_unit PRIVATE tests/unit/apps/neo_switches_test.cpp apps/larp/neo_switches.cpp)
+endif()
+
+# The graphics mode and the system check of the start (apps/larp/graphics_mode.h, syscheck.h,
+# design/LOW-END-MODE.md), in the program whatever its GPU layer, and in the unit tests.
+if(TARGET larp)
+  target_sources(larp PRIVATE apps/larp/graphics_mode.cpp apps/larp/syscheck.cpp apps/larp/syscheck_win.cpp)
+endif()
+if(TARGET larp_unit)
+  target_sources(larp_unit PRIVATE tests/unit/apps/graphics_mode_test.cpp tests/unit/apps/syscheck_test.cpp
+    apps/larp/graphics_mode.cpp apps/larp/syscheck.cpp apps/larp/syscheck_win.cpp)
+endif()
+
 if(LARP_RUST_GPU)
   set(LARP_FFI_DIR ${PROJECT_SOURCE_DIR}/ffi/larp-gpu-ffi)
   get_filename_component(LARP_FFI_ROOT "${CMAKE_BINARY_DIR}/.." ABSOLUTE)
@@ -111,6 +137,8 @@ if(LARP_RUST_GPU)
       set(LARP_FFI_SUFFIX "-rel")
       set(LARP_FFI_FEATURES --features release-src)
     endif()
+    # Neo's patches for this flavor, applied to a copy (cmake/RustPatches.cmake); the checkout otherwise.
+    larp_rust_patched_source("${LARP_RUST_RELEASE_DIR}" "${LARP_RUST_SRC}" LARP_RUST_RELEASE_DIR LARP_FFI_PATCH_STAMP)
     file(TO_CMAKE_PATH "${LARP_RUST_RELEASE_DIR}" LARP_FFI_RELEASE_DIR)
     set(LARP_FFI_MANIFEST_DIR "${LARP_FFI_ROOT}/ffi-manifest${LARP_FFI_SUFFIX}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LARP_FFI_DIR}/Cargo.toml)
@@ -138,11 +166,19 @@ path = \"${LARP_FFI_DIR}/src/lib.rs\""
     set(LARP_FFI_MANIFEST_DIR ${LARP_FFI_DIR})
     set(LARP_FFI_SUFFIX "")
     set(LARP_FFI_FEATURES "")
+    set(LARP_FFI_PATCH_STAMP "")
   endif()
-  if(LARP_RUST_SRC STREQUAL "release")
-    # The native output the start chose goes to the layer through larp-core, which this source has
-    # (larp_core::NATIVE_OUTPUT; the crate's feature and its optional dependency).
+  if(LARP_RUST_SRC STREQUAL "release" OR LARP_RUST_SRC STREQUAL "amd")
+    # The native output the start chose goes to the layer through larp-core, which both sources have
+    # (larp_core::NATIVE_OUTPUT, which run.rs of v1.2.4-amd sets as the release's does; the crate's feature
+    # and its optional dependency).
     list(APPEND LARP_FFI_FEATURES --features native-output)
+  endif()
+  # mimalloc for the library's Rust allocations, as the released larp.exe has it (the crate's default
+  # feature `mimalloc`, ffi/larp-gpu-ffi/src/heap.rs). LARP_SYSTEM_HEAP=1 turns it off for one run.
+  option(LARP_RUST_MIMALLOC "mimalloc as the Rust GPU layer's allocator (the released program's)" ON)
+  if(NOT LARP_RUST_MIMALLOC)
+    list(APPEND LARP_FFI_FEATURES --no-default-features)
   endif()
   message(STATUS "LARP_RUST_GPU: larp-gpu from the ${LARP_RUST_SRC} source (${LARP_FFI_MANIFEST_DIR}/Cargo.toml)")
   if(CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -165,14 +201,61 @@ path = \"${LARP_FFI_DIR}/src/lib.rs\""
   set(LARP_FFI_LIB "${LARP_FFI_TARGET_DIR}/release/larp_gpu_ffi.lib")
   file(GLOB LARP_FFI_SOURCES CONFIGURE_DEPENDS ${LARP_FFI_DIR}/src/*.rs)
 
+  # No path of the build machine in the Rust layer: panic locations, `file!()` and the log's `reader=` fields
+  # name a file under a fixed word in place of the folder it was compiled in. The last prefix that matches
+  # is the one rustc takes, so the wider folders come first:
+  #   build     the build root                      neo    this tree (ffi/larp-gpu-ffi)
+  #   larp-gpu  the Rust source that is built        cargo  cargo's home (the crates of crates.io; it is
+  #             (the checkout or its patched copy)          under the user's folder, whose name it would tell)
+  #   rust      rustup's home (the toolchain)
+  # Passed as cargo's `build.rustflags` (a TOML list, so a folder with a space in its name works); a RUSTFLAGS
+  # of the environment replaces it, as cargo's rule is. One change of these flags compiles the layer once more.
+  # `env!("CARGO_MANIFEST_DIR")` (larp-core's policy.rs) is not a path rustc remaps: that one folder stays.
+  if(DEFINED ENV{CARGO_HOME})
+    set(larp_cargo_home "$ENV{CARGO_HOME}")
+  else()
+    set(larp_cargo_home "$ENV{USERPROFILE}/.cargo")
+  endif()
+  if(DEFINED ENV{RUSTUP_HOME})
+    set(larp_rustup_home "$ENV{RUSTUP_HOME}")
+  else()
+    set(larp_rustup_home "$ENV{USERPROFILE}/.rustup")
+  endif()
+  if(LARP_RUST_SRC STREQUAL "pinned")
+    set(larp_rust_built_from "${PROJECT_SOURCE_DIR}/ref/src")
+  else()
+    set(larp_rust_built_from "${LARP_RUST_RELEASE_DIR}")
+  endif()
+  set(larp_remaps "")
+  foreach(pair "${LARP_FFI_ROOT}|build" "${PROJECT_SOURCE_DIR}|neo" "${larp_rust_built_from}|larp-gpu"
+               "${larp_cargo_home}|cargo" "${larp_rustup_home}|rust")
+    string(REPLACE "|" ";" pair "${pair}")
+    list(GET pair 0 from)
+    list(GET pair 1 to)
+    get_filename_component(from "${from}" ABSOLUTE)
+    file(TO_NATIVE_PATH "${from}" from_native)
+    # Both spellings: cargo hands rustc the native one, a `path =` of a manifest may keep the other.
+    foreach(spelling "${from_native}" "${from}")
+      if(spelling MATCHES "'")
+        message(FATAL_ERROR "LARP_RUST_GPU: the folder ${spelling} has a ' in its name; its path cannot be kept out of the Rust layer")
+      endif()
+      list(APPEND larp_remaps "'--remap-path-prefix=${spelling}=${to}'")
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES larp_remaps)
+  list(JOIN larp_remaps ", " larp_remaps)
+  set(LARP_FFI_RUSTFLAGS "build.rustflags=[${larp_remaps}]")
+
   add_custom_command(OUTPUT ${LARP_FFI_LIB}
     COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${LARP_RUST_TOOLCHAIN} "CARGO_TARGET_DIR=${LARP_FFI_TARGET_DIR}"
             ${LARP_FFI_ENV}
             ${LARP_CARGO} build --release --offline -j ${LARP_RUST_JOBS}
             --manifest-path ${LARP_FFI_MANIFEST_DIR}/Cargo.toml ${LARP_FFI_FEATURES}
+            --config "${LARP_FFI_RUSTFLAGS}"
     # cargo leaves an up-to-date library's time alone.
     COMMAND ${CMAKE_COMMAND} -E touch_nocreate ${LARP_FFI_LIB}
     DEPENDS ${LARP_FFI_MANIFEST_DIR}/Cargo.toml ${LARP_FFI_MANIFEST_DIR}/Cargo.lock ${LARP_FFI_SOURCES}
+            ${LARP_FFI_PATCH_STAMP}
     WORKING_DIRECTORY ${LARP_FFI_DIR}
     COMMENT "cargo: the Rust GPU layer (ffi/larp-gpu-ffi) as a static library"
     USES_TERMINAL VERBATIM)

@@ -96,7 +96,7 @@ bool host_device() {
 
 // Under the temporary folder: a cache inside a source tree is refused (rule #1), and a build folder may be
 // inside the checkout.
-Path cache_dir() { return std::filesystem::temp_directory_path() / "larp-unit-pipeline-test-cache"; }
+Path cache_dir() { return check::temp_dir() / "larp-unit-pipeline-test-cache"; }
 
 // What the tests below share is the process's: the translator's hooks, the pipelines' folder (the first one
 // named wins), the lists and blobs in it, the device as the parent of its objects. Each test that needs one
@@ -600,7 +600,7 @@ namespace fs = std::filesystem;
 
 // A folder of a test's own under the temporary folder, empty.
 Path scratch(std::string_view name) {
-  const Path dir = fs::temp_directory_path() / "larp-unit-pipeline-test-scratch" / name;
+  const Path dir = check::temp_dir() / "larp-unit-pipeline-test-scratch" / name;
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);
@@ -608,7 +608,7 @@ Path scratch(std::string_view name) {
 }
 void drop_scratch() {
   std::error_code ec;
-  fs::remove_all(fs::temp_directory_path() / "larp-unit-pipeline-test-scratch", ec);
+  fs::remove_all(check::temp_dir() / "larp-unit-pipeline-test-scratch", ec);
 }
 
 std::string read_text(const Path& path) {

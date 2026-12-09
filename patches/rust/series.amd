@@ -1,0 +1,12 @@
+# LarpCity Neo's patches on the released AMD Rust source (v1.2.4-amd, 15c6efcd), applied in this order
+# by cmake/RustPatches.cmake to a copy of the checkout. One path a line, relative to this folder.
+# README.md here has the rules; design/HYBRID.md says why the other upstream patches are left out here.
+
+# Neo's own: each behind a LARP_NEO_* switch.
+common/0001-pipelines-ahead.patch
+common/0002-card-memory-reserve-trim.patch
+common/0003-card-budget-advisor.patch
+common/0004-no-build-folder.patch
+
+# Merged upstream after the pin; Cache: FULL (every shader is translated once more).
+upstream/0101-ssr-reciprocal-3251.patch

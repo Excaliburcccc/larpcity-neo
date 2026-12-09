@@ -19,7 +19,7 @@ namespace {
 
 struct Scratch {
   Path dir;
-  explicit Scratch(const char* name) : dir(fs::temp_directory_path() / name) {
+  explicit Scratch(const char* name) : dir(check::temp_dir() / name) {
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
@@ -175,4 +175,46 @@ TEST(start_quiet_title_watchdog) {
   flag = 0;
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   CHECK(flag == 0);
+}
+
+// LARP_RESIDENCY_BY_CARD (larp/hle/perf_switch.h): the rule alone. The user's
+// value always wins; a value of blanks is no value; under 7 GiB the layer's
+// residency priorities are turned off, only with the switch on.
+TEST(start_residency_priority_follows_the_card_only_when_asked_and_unset) {
+  using start::ResidencyChoice;
+  using start::residency_by_card;
+  constexpr u64 kGiB = u64{1} << 30;
+  // Switch off: nothing is ever set (the old behaviour, the oracle).
+  for (const u64 bytes : {u64{0}, 4 * kGiB, 6 * kGiB, 7 * kGiB - 1, 7 * kGiB, 8 * kGiB, 32 * kGiB}) {
+    const start::ResidencyDecision d = residency_by_card(false, std::nullopt, bytes);
+    CHECK(!d.set_off);
+    CHECK(d.choice == ResidencyChoice::SwitchOff);
+  }
+  // Switch on: off under 7 GiB, left from there.
+  CHECK(residency_by_card(true, std::nullopt, 6 * kGiB).set_off);
+  CHECK(residency_by_card(true, std::nullopt, 6 * kGiB).choice == ResidencyChoice::LowMemoryOff);
+  CHECK(residency_by_card(true, std::nullopt, 7 * kGiB - 1).set_off);
+  CHECK(!residency_by_card(true, std::nullopt, 7 * kGiB).set_off);
+  CHECK(residency_by_card(true, std::nullopt, 8 * kGiB).choice == ResidencyChoice::Left);
+  // The user's value, whatever it says, on any card.
+  for (const std::wstring_view user : {L"0", L"1", L" 0 ", L"off", L"anything"}) {
+    for (const u64 bytes : {4 * kGiB, 12 * kGiB}) {
+      const start::ResidencyDecision d = residency_by_card(true, user, bytes);
+      CHECK(!d.set_off);
+      CHECK(d.choice == ResidencyChoice::UserSet);
+    }
+  }
+  // Empty or blanks: not set.
+  CHECK(residency_by_card(true, L"", 6 * kGiB).set_off);
+  CHECK(residency_by_card(true, L"  \t", 6 * kGiB).set_off);
+  CHECK(!residency_by_card(false, L" ", 6 * kGiB).set_off);
+  // No card found: nothing is set.
+  CHECK(!residency_by_card(true, std::nullopt, std::nullopt).set_off);
+  CHECK(residency_by_card(true, std::nullopt, std::nullopt).choice == ResidencyChoice::UnknownCard);
+  // The query itself answers on a PC with a card (none in a session without
+  // one, which is not a failure).
+  if (const std::optional<start::Card> card = start::first_card()) {
+    CHECK(!card->name.empty());
+    CHECK(card->vendor != 0);
+  }
 }

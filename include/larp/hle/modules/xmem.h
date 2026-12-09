@@ -47,6 +47,31 @@ void XMemFreeDefault(void* address, u64 attributes);
 // A retail console has no tools memory.
 i32 XMemIsToolsMemAvailable();
 
+// The heap behind XMemAllocDefault's blocks. The release takes them from
+// its global allocator (`std::alloc::alloc`: mimalloc, whose per-thread
+// heaps keep the title's threads from queueing on the system heap's lock);
+// this runtime alone has the C runtime's (`_aligned_malloc`), so the
+// program installs the Rust bridge's allocator here where it links one
+// (apps/larp/imports.cpp), and LARP_XMEM_SYSTEM_HEAP=1 keeps the C
+// runtime's for a comparison. `align` is a power of two, `size` is not 0;
+// `free` gets what `alloc` got.
+struct DefaultHeap {
+  void* (*alloc)(usize size, usize align) = nullptr;
+  void (*free)(void* block, usize size, usize align) = nullptr;
+};
+// Installs `heap` for the blocks allocated from now on; once a process (a
+// second heap is refused: false). Every block remembers where it came from,
+// so one allocated before is still freed by the C runtime.
+bool set_default_heap(const DefaultHeap& heap) noexcept;
+// New blocks from the C runtime again, or from the installed heap again
+// (the opt-out, and tests). Blocks are freed where they came from.
+void use_installed_default_heap(bool use) noexcept;
+// Whether new blocks come from an installed heap.
+[[nodiscard]] bool default_heap_installed() noexcept;
+// LARP_XMEM_SYSTEM_HEAP's value: whether it asks for the C runtime's heap
+// (1, on, true, yes; anything else, unset and empty: no).
+[[nodiscard]] bool system_heap_asked(std::optional<std::string_view> value) noexcept;
+
 // The title's alias pool is the allocation of `count` physical pages: a
 // reserved section whose views stay uncommitted; an access there all the
 // same commits its page, with a warning. Call before the title runs.

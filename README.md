@@ -35,26 +35,26 @@ The Rust code is the source of the regular LarpCity at commit [`06c7b857`](https
 | Repository | `larpcity/larpcity-neo` (this one) | [`larpcity/larp`](https://github.com/larpcity/larp) |
 | Language | C++23, with the Rust GPU and shader layer inside | Rust |
 | Maturity | experimental test builds, pre-release only | the supported builds; Latest release |
-| Platforms | Windows, NVIDIA | Windows NVIDIA, Windows AMD, Linux |
+| Platforms | Windows NVIDIA and AMD (two builds; the AMD one has the GPU and shader code of `v1.2.4-amd`) | Windows NVIDIA, Windows AMD, Linux |
 | Install folder | `LarpNeo\` | `Larp\` |
 | Window title | starts with `LarpCity Neo` | shows `LarpCity v1.2.x` |
 | First lines of `play.log` | `larp build neo-t<N> (<commit>)` (Test N) and `LarpCity Neo is the C++ edition, separate from the regular LarpCity 1.2.x builds` | a `larp build v1.2.x` line |
 | Default folders when started by hand | `%LOCALAPPDATA%\larp-neo\{cache,data}` | `%LOCALAPPDATA%\larp\{cache,data}` |
-| Shader and pipeline cache | its own folder; same format as v1.2.5 / v1.2.6-rc.x, so a copy of that cache is reused | |
+| Shader and pipeline cache | its own folder. Tests 1 and 2 reuse a copy of a v1.2.5 / v1.2.6-rc.x cache; a test whose notes say "Shader cache impact: FULL" rebuilds it at the first start | |
 | `nv-profile`, `zip-logs`, `inspect`, `translate` and the other tool commands | not yet | yes |
-| F10 settings menu in the game | not yet (edit `settings.ini`) | yes |
+| F10 settings menu in the game | the classic panel, English only; its Controls tab does not write `controls.ini` yet | yes |
 | Mods loader, trainer | not yet | yes |
 | Languages | English | many |
-| Controllers | XInput | XInput, native DualSense |
+| Controllers | XInput; PlayStation pads through SDL3 (no trigger rumble, adaptive triggers or light bar) | XInput, native DualSense |
 
-Because the GPU and shader code is the released one, the picture is meant to be the same as v1.2.6-rc.2. Everything around it is new code.
+Because the GPU and shader code is the released one, the picture is meant to be the same as v1.2.6-rc.2 (the AMD build: as `v1.2.4-amd`). Everything around it is new code.
 
 ## Using a Neo build
 
 Download a zip from this repository's [Releases](https://github.com/larpcity/larpcity-neo/releases) (they are all marked pre-release) and read `README-NEO.txt` in it. In short:
 
 1. Extract into a new folder, never over a `Larp` folder. You get `LarpNeo\`.
-2. Run `copy-from-larp.cmd` to **copy** your game folder setting, saves, settings and shader cache from a regular `Larp` folder (which is only read), or `configure.cmd` for a clean start.
+2. Run `copy-from-larp.cmd` to **copy** your game folder setting, saves and settings (and the shader cache, in a test that can reuse it) from a regular `Larp` folder (which is only read), or `configure.cmd` for a clean start.
 3. Run `series-x.cmd` or `series-s.cmd`.
 
 **Going back:** delete the `LarpNeo` folder. Nothing else was installed and your `Larp` folder was never touched.
@@ -79,6 +79,18 @@ ctest --test-dir ..\larpcity-neo-build\msvc-release --output-on-failure
 
 - The build tree is `..\larpcity-neo-build\<preset>`, beside the checkout (`CMakePresets.json`), not inside it. A checkout or build folder whose path has spaces in it works.
 - `third_party/larp` must be the submodule's checkout (`git submodule update --init` if you cloned without `--recurse-submodules`). Another checkout of larp at `06c7b857` can be named with `-DLARP_RUST_RELEASE_DIR=<path>`. With another commit the shader cache no longer matches the released builds'.
+- `patches/rust` holds Neo's changes to the Rust source as a patch series: fixes merged in larp after the pinned commit, and Neo's own changes, each behind a switch. The build applies it to a copy in the build folder (`ffi-src-release`), never to `third_party/larp`; it needs `git` on the PATH. `-DLARP_RUST_PATCHES=OFF` builds the source as released. Some patches change the shader cache key (`Cache: FULL` in their header): a build with them does not share a cache with the released builds. See `patches/rust/README.md`.
+- The AMD build: `-DLARP_RUST_SRC=amd` with a checkout of larp at `v1.2.4-amd` (15c6efcd), at `..\larpcity-neo-build\amd-src` or named with `-DLARP_RUST_AMD_DIR=<path>`. Its crates are the release's, fetched with its own manifest. Beside the release build:
+
+  ```bat
+  git clone --depth 1 --branch v1.2.4-amd https://github.com/larpcity/larp ..\larpcity-neo-build\amd-src
+  cmake --preset msvc-release -B ..\larpcity-neo-build\msvc-release-amd -DLARP_RUST_SRC=amd
+  cargo +1.98.1 fetch --manifest-path ..\larpcity-neo-build\ffi-manifest-amd\Cargo.toml
+  cmake --build ..\larpcity-neo-build\msvc-release-amd
+  ctest --test-dir ..\larpcity-neo-build\msvc-release-amd --output-on-failure
+  ```
+
+  `design/HYBRID.md` has what the AMD build does differently.
 - A test release names itself: `-DNEO_RELEASE=ON` gives the log line `larp build neo-t<N> (<commit>)` and the window title `LarpCity Neo · Test <N>`, N being `NEO_TEST` in `CMakeLists.txt` (`-DNEO_TEST=<N>` for another). `-DLARP_BUILD=<name>` and `"-DLARP_BUILD_TITLE=<text>"` name a build by hand. Without any of them a build calls itself `cpp-<commit>`.
 - `-DLARP_RUST_GPU=OFF` builds a pure C++ `larp.exe` with no Rust at all. It does not run the title yet: the C++ GPU layer is not finished.
 - `-DLARP_RUST_SRC=pinned` is for the development tree only: it needs the reference snapshot `ref/src`, which is not in this repository.

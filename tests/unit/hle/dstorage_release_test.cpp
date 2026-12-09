@@ -519,7 +519,7 @@ struct TempDir {
   explicit TempDir(const char* label) {
     static int next = 0;
     std::error_code ec;
-    path = std::filesystem::current_path(ec) / "larp-dstorage-test" /
+    path = check::work_dir() / "larp-dstorage-test" /
            ("store-" + std::string(label) + "-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(next++));
     std::filesystem::remove_all(path, ec);
     std::filesystem::create_directories(path, ec);
@@ -694,4 +694,43 @@ TEST(dstorage_store_streaming_index_load_spans_multiple_chunks) {
     REQUIRE(got.has_value());
     CHECK(same(got->bytes(), std::vector<u8>(64, static_cast<u8>(i))));
   }
+}
+
+// The index's entries have a limit of their own (the table is in memory: a
+// zlib-only route adds tens of thousands of small results, larp #3629's
+// review). At the limit nothing more is added; what is there stays readable,
+// also after a reload under a smaller limit.
+TEST(dstorage_store_stops_adding_at_its_entry_limit) {
+  const TempDir dir("entries");
+  const st::FileId file = fake_file("G:\\data\\small.rpf");
+  static_assert(st::detail::kMaxEntries == 917'504);
+  const std::vector<u8> payload(256, 0x5A);
+  {
+    st::detail::Private store(dir.path, 64 * kMiB, 8);
+    REQUIRE(store.load());
+    for (u64 i = 0; i < 8; ++i) CHECK(store.append(file, fake_request(i * 0x1000, payload.size()), payload) == Outcome::Stored);
+    CHECK(store.entries() == 8);
+    const u64 end = store.data_end();
+    CHECK(store.append(file, fake_request(0x100000, payload.size()), payload) == Outcome::OverCap);
+    CHECK(store.append(file, fake_request(0, payload.size()), payload) == Outcome::Duplicate);
+    CHECK(store.entries() == 8);
+    CHECK(store.data_end() == end);
+    CHECK(!store.holds(file, fake_request(0x100000, payload.size())));
+    const auto got = store.get(file, fake_request(0x3000, payload.size()));
+    REQUIRE(got.has_value());
+    CHECK(same(got->bytes(), payload));
+  }
+  {
+    // Reloaded under a smaller limit: the first entries, no more.
+    st::detail::Private fewer(dir.path, 64 * kMiB, 5);
+    REQUIRE(fewer.load());
+    CHECK(fewer.entries() == 5);
+    CHECK(fewer.append(file, fake_request(0x200000, payload.size()), payload) == Outcome::OverCap);
+    fewer.close_files();
+  }
+  // And under the usual one: all eight, and room for more.
+  st::detail::Private usual(dir.path, 64 * kMiB);
+  REQUIRE(usual.load());
+  CHECK(usual.entries() == 8);
+  CHECK(usual.append(file, fake_request(0x300000, payload.size()), payload) == Outcome::Stored);
 }
