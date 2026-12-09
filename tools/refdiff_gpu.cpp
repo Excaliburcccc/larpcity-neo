@@ -1580,9 +1580,82 @@ int gpu_shadow_table_cases(u64 n) {
 // The modes of this file; -1 where `argv[1]` is none of them.
 // tools/refdiff_gpu_mem.cpp: the memory-management cluster's modes; -1 where the mode is not one of its.
 int gpu_mem_run(int argc, char** argv);
+// tools/refdiff_gpu_copy.cpp: shadow.rs's copies; -1 where the mode is not its.
+int gpu_copy_run(int argc, char** argv);
+// tools/refdiff_gpu_wide.cpp: shadow.rs's pool of threads; -1 where the mode is not its.
+int gpu_wide_run(int argc, char** argv);
+// tools/refdiff_gpu_lookup.cpp: shadow.rs's lookup of title buffers' copies; -1 where the mode is not its.
+int gpu_lookup_run(int argc, char** argv);
+// tools/refdiff_gpu_host_runs.cpp: host.rs's copy queue runs; -1 where the mode is not its.
+int gpu_host_runs_run(int argc, char** argv);
+// tools/refdiff_gpu_host_pure.cpp: host.rs's pure helpers; -1 where the mode is not its.
+int gpu_host_pure_run(int argc, char** argv);
+// tools/refdiff_gpu_host_retire.cpp: host.rs's retirement; -1 where the mode is not its.
+int gpu_host_retire_run(int argc, char** argv);
+// tools/refdiff_gpu_host_report.cpp: host.rs's report lines; -1 where the mode is not its.
+int gpu_host_report_run(int argc, char** argv);
+// tools/refdiff_gpu_host_device.cpp: host.rs's device choice and features; -1 where the mode is not its.
+int gpu_host_device_run(int argc, char** argv);
+// tools/refdiff_gpu_host_adapter.cpp: host.rs's device checks and adapter answers; -1 where the mode is not its.
+int gpu_host_adapter_run(int argc, char** argv);
+// tools/refdiff_gpu_host_create.cpp: host.rs's struct Host, host() and create(); -1 where the mode is not its.
+int gpu_host_create_run(int argc, char** argv);
+// tools/refdiff_gpu_host_answers.cpp: Host's answers asked once and the hooks they fill; -1 where the mode is not its.
+int gpu_host_answers_run(int argc, char** argv);
+// tools/refdiff_gpu_host_buffers.cpp: host objects' notes and names, Counted, read-back and upload buffers; -1
+// where the mode is not its.
+int gpu_host_buffers_run(int argc, char** argv);
+// tools/refdiff_gpu_draw.cpp: draw.rs; -1 where the mode is not its.
+int gpu_draw_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_copies.cpp: draw.rs's host copies; -1 where the mode is not its.
+int gpu_draw_copies_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_set.cpp: draw.rs's setters; -1 where the mode is not its.
+int gpu_draw_set_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_prep.cpp: draw.rs's asks before a draw; -1 where the mode is not its.
+int gpu_draw_prep_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_ready.cpp: draw.rs's views made ready; -1 where the mode is not its.
+int gpu_draw_ready_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_lists.cpp: draw.rs's lists of a table's view slots; -1 where the mode is not its.
+int gpu_draw_lists_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_tables.cpp: draw.rs's view tables of a stage put together for a bind; -1 where the mode is not its.
+int gpu_draw_tables_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_entries.cpp: draw.rs's entries of a table's list made at a bind; -1 where the mode is not its.
+int gpu_draw_entries_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_heap.cpp: draw.rs's pass over the view heap's buffer views; -1 where the mode is not its.
+int gpu_draw_heap_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_roots.cpp: draw.rs's root views made at a bind and host command signatures; -1 where the mode is not its.
+int gpu_draw_roots_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_bind.cpp: draw.rs's State::bind; -1 where the mode is not its.
+int gpu_draw_bind_run(int argc, char** argv);
+// tools/refdiff_gpu_draw_dispatch.cpp: draw.rs's State::dispatch and dispatch_mesh; -1 where the mode is not its.
+int gpu_draw_dispatch_run(int argc, char** argv);
 
 int gpu_run(int argc, char** argv) {
   if (const int mem = gpu_mem_run(argc, argv); mem >= 0) return mem;
+  if (const int copies = gpu_copy_run(argc, argv); copies >= 0) return copies;
+  if (const int wide = gpu_wide_run(argc, argv); wide >= 0) return wide;
+  if (const int lookup = gpu_lookup_run(argc, argv); lookup >= 0) return lookup;
+  if (const int host_runs = gpu_host_runs_run(argc, argv); host_runs >= 0) return host_runs;
+  if (const int host_pure = gpu_host_pure_run(argc, argv); host_pure >= 0) return host_pure;
+  if (const int host_retire = gpu_host_retire_run(argc, argv); host_retire >= 0) return host_retire;
+  if (const int host_report = gpu_host_report_run(argc, argv); host_report >= 0) return host_report;
+  if (const int host_device = gpu_host_device_run(argc, argv); host_device >= 0) return host_device;
+  if (const int host_adapter = gpu_host_adapter_run(argc, argv); host_adapter >= 0) return host_adapter;
+  if (const int host_create = gpu_host_create_run(argc, argv); host_create >= 0) return host_create;
+  if (const int host_answers = gpu_host_answers_run(argc, argv); host_answers >= 0) return host_answers;
+  if (const int host_buffers = gpu_host_buffers_run(argc, argv); host_buffers >= 0) return host_buffers;
+  if (const int draws = gpu_draw_run(argc, argv); draws >= 0) return draws;
+  if (const int copies3 = gpu_draw_copies_run(argc, argv); copies3 >= 0) return copies3;
+  if (const int set4 = gpu_draw_set_run(argc, argv); set4 >= 0) return set4;
+  if (const int prep5 = gpu_draw_prep_run(argc, argv); prep5 >= 0) return prep5;
+  if (const int ready5 = gpu_draw_ready_run(argc, argv); ready5 >= 0) return ready5;
+  if (const int lists6 = gpu_draw_lists_run(argc, argv); lists6 >= 0) return lists6;
+  if (const int tables6 = gpu_draw_tables_run(argc, argv); tables6 >= 0) return tables6;
+  if (const int entries7 = gpu_draw_entries_run(argc, argv); entries7 >= 0) return entries7;
+  if (const int heap7 = gpu_draw_heap_run(argc, argv); heap7 >= 0) return heap7;
+  if (const int roots8 = gpu_draw_roots_run(argc, argv); roots8 >= 0) return roots8;
+  if (const int bind8 = gpu_draw_bind_run(argc, argv); bind8 >= 0) return bind8;
+  if (const int disp8 = gpu_draw_dispatch_run(argc, argv); disp8 >= 0) return disp8;
   if (argc >= 3 && std::strcmp(argv[1], "gpu-leaves") == 0) return gpu_leaves_cases(std::strtoull(argv[2], nullptr, 10));
   if (argc >= 3 && std::strcmp(argv[1], "gpu-barriers") == 0)
     return gpu_barriers_cases(std::strtoull(argv[2], nullptr, 10));
